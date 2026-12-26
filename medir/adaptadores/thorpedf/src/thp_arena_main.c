@@ -18,7 +18,9 @@ static int escribir_ppm_directo(const char *ruta, const thp_lienzo_rgb *l) {
     return close(fd) == 0;
 }
 
+const char *g_thp_argv0 = NULL;
 int main(int argc, char **argv) {
+    g_thp_argv0 = (argc > 0) ? argv[0] : NULL;
     if (argc < 5) return 2;
     char *cola = NULL;
     long lado = strtol(argv[2], &cola, 10);

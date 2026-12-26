@@ -69,7 +69,7 @@ int thp_renderizar_imagen_raster_masivo(const thp_documento *doc, thp_vista vpag
     size_t ctam = 0;
     uint8_t *cflujo = thp_leer_contenidos_pagina(doc, vpag, &ctam);
     if (cflujo && ctam > 0) {
-        const uint8_t *p = cflujo, *fin = cflujo + ctam;
+        size_t li_g = 0, of_g = ctam; thp_detectar_envoltorio_ini_fin(cflujo, ctam, &li_g, &of_g); const uint8_t *p = cflujo + li_g, *fin = cflujo + of_g;
         double nums[16], last_re[4] = {0,0,0,0};
         int n_num = 0, has_re = 0, seen_do = 0, sp_c = 0; double c_st[16][4];
         float cur_rgb[3] = {0.0f, 0.0f, 0.0f};
@@ -91,7 +91,7 @@ int thp_renderizar_imagen_raster_masivo(const thp_documento *doc, thp_vista vpag
                 double a = nums[n_num-6], d = nums[n_num-3], e = nums[n_num-2], f = nums[n_num-1];
                 c_tx += c_sx * e; c_ty += c_sy * f; c_sx *= a; c_sy *= d; n_num = 0;
             } else if (tl == 2 && memcmp(t0, "Do", 2) == 0) {
-                im_w = c_sx; im_h = c_sy; im_x = c_tx; im_y = c_ty; seen_do = 1; n_num = 0;
+                if (!seen_do && fabs(c_sx) > 100.0 && fabs(c_sy) > 100.0) { im_w = fabs(c_sx); im_h = fabs(c_sy); im_x = c_tx; im_y = c_ty; seen_do = 1; } n_num = 0;
             } else if (tl == 1 && *t0 == 0x6D && n_num >= 2) {
                 double x = nums[n_num-2]*c_sx + c_tx, y = nums[n_num-1]*c_sy + c_ty;
                 s_x0 = s_x1 = x; s_y0 = s_y1 = y; s_pts = 1; n_num = 0;
@@ -386,7 +386,7 @@ static void *thp_cs_grid_slice_worker(void *arg) {
                 }
             }
             pts = 0; n_num = 0;
-        } else if (tl == 1 && *t0 == 0x53 && pts >= 2) {
+        } else if (tl == 1 && (*t0 == 0x53 || *t0 == 0x73) && pts >= 2) {
             if (!t->top_rect.valid && (max_x - min_x) > w_pt * 0.80 && d_on > 50.0) {
                 t->top_rect = (thp_dash_rect_top){1, min_x, min_y, max_x, max_y, lw, d_on, d_off, d_ph, sr, sg, sb};
                 pts = 0; n_num = 0; continue;
@@ -1028,12 +1028,14 @@ int thp_cs_exec_vector_grid(const thp_documento *doc, const uint8_t *flujo, size
             if (!got_bg && ((stl == 2 && (memcmp(st0, "rg", 2) == 0 || memcmp(st0, "sc", 2) == 0)) || (stl == 3 && memcmp(st0, "scn", 3) == 0)) && n_sn >= 3) {
                 p_bg[0] = (float)sn[n_sn-3]; p_bg[1] = (float)sn[n_sn-2]; p_bg[2] = (float)sn[n_sn-1];
                 got_bg = 1;
+            } else if (stl == 2 && memcmp(st0, "BT", 2) == 0) {
+                break;
             } else if (stl == 2 && memcmp(st0, "cm", 2) == 0 && n_sn >= 6) {
                 double a = sn[n_sn-6], b = sn[n_sn-5], c = sn[n_sn-4], d = sn[n_sn-3], e = sn[n_sn-2], f = sn[n_sn-1];
-                if (hypot(a, b) < 0.99 || fabs(b) > 1e-4) {
-                    pm[0] = a; pm[1] = b; pm[2] = c; pm[3] = d; pm[4] = e; pm[5] = f;
-                    break;
-                }
+                double r0 = a * pm[0] + b * pm[2], r1 = a * pm[1] + b * pm[3];
+                double r2 = c * pm[0] + d * pm[2], r3 = c * pm[1] + d * pm[3];
+                double r4 = e * pm[0] + f * pm[2] + pm[4], r5 = e * pm[1] + f * pm[3] + pm[5];
+                pm[0] = r0; pm[1] = r1; pm[2] = r2; pm[3] = r3; pm[4] = r4; pm[5] = r5;
             }
             n_sn = 0;
         }
@@ -1111,6 +1113,39 @@ int thp_cs_exec_vector_grid(const thp_documento *doc, const uint8_t *flujo, size
             }
         }
         free(tr[i].acc_r); free(tr[i].acc_g); free(tr[i].acc_b); free(tr[i].tocado);
+    }
+    {
+        size_t lim_s0 = (tam > 32768u) ? 32768u : tam;
+        const uint8_t *p_start = flujo;
+        for (const uint8_t *q = flujo + 1; q + 2 < flujo + (lim_s0 > 1024u ? 1024u : lim_s0); q++) {
+            if ((*q == 'f' || *q == 'F') && q[-1] <= 0x20u && (q[1] <= 0x20u || (q[1] == '*' && q[2] <= 0x20u))) {
+                p_start = (q[1] == '*') ? (q + 2) : (q + 1);
+                break;
+            }
+        }
+        const uint8_t *p_d0 = NULL, *p_s0 = NULL;
+        for (const uint8_t *q = p_start + 1; q + 2 < flujo + lim_s0; q++) {
+            if (*q == 'd' && (q[-1] <= 0x20u || q[-1] == ']') && (q[1] <= 0x20u || q[1] == '[' || q[1] == '/')) { p_d0 = q; break; }
+        }
+        if (p_d0) {
+            for (const uint8_t *q = p_d0 + 1; q + 2 < flujo + lim_s0; q++) {
+                if ((*q == 'S' || *q == 's' || *q == 'B' || *q == 'b') && q[-1] <= 0x20u) {
+                    if ((q[0] == 'B' || q[0] == 'b') && q[1] == '*' && q[2] <= 0x20u) { p_s0 = q + 1; break; }
+                    if (q[1] <= 0x20u || q[1] == '/') { p_s0 = q; break; }
+                }
+            }
+        }
+        if (p_s0 && p_s0 > p_start) {
+            size_t len_s0 = (size_t)((p_s0 + 1) - p_start);
+            uint8_t *buf_s0 = (uint8_t *)malloc(len_s0 + 24u);
+            if (buf_s0) {
+                memcpy(buf_s0, "q 1 J 1 j\n", 10); memcpy(buf_s0 + 10, p_start, len_s0); memcpy(buf_s0 + 10 + len_s0, "\nQ Q Q\n", 8);
+                double b_dyn[4] = {0.0, 0.0, (double)w / esc, (double)h / esc};
+                thp_vista vp_empty = {NULL, 0};
+                (void)thp_motor_general_2d_ejecutar(doc, vp_empty, vp_empty, buf_s0, len_s0 + 17u, b_dyn, 65536, esc, lienzo);
+                free(buf_s0);
+            }
+        }
     }
     thp_render_cid_truetype_overlay(doc, flujo, tam, esc, lienzo);
     return 0;
