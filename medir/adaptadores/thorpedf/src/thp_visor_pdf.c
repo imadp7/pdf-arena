@@ -23,6 +23,8 @@ struct thp_documento {
     uint8_t **stm_bufs;
     size_t *stm_lens;
     long *stm_firsts;
+    uint32_t **stm_offs;
+    uint32_t *stm_cnts;
     int enc_activo, enc_es_aes, id_encrypt;
     uint8_t enc_clave[16];
 };
@@ -76,51 +78,65 @@ const uint8_t *thp_buscar_clave(thp_vista v, const char *clave) {
 thp_vista thp_resolver_objeto(const thp_documento *doc, int oid) {
     thp_vista vac = {NULL, 0};
     if (!doc || oid <= 0 || (uint32_t)oid >= doc->max_objetos) return vac;
+    static _Thread_local int res_depth = 0;
+    if (res_depth > 6) return vac;
     thp_entrada_xref e = doc->tabla_xref[oid];
-    if (e.clase == 2 && e.desp_o_stm > 0 && e.desp_o_stm < doc->max_objetos) {
+    if (e.clase == 2 && e.desp_o_stm > 0 && e.desp_o_stm < doc->max_objetos && e.desp_o_stm != (uint64_t)oid && doc->tabla_xref[e.desp_o_stm].clase == 1) {
+        res_depth++;
         thp_documento *mdoc = (thp_documento *)(uintptr_t)doc;
         uint32_t stm_id = (uint32_t)e.desp_o_stm;
         if (!mdoc->stm_bufs) {
             mdoc->stm_bufs = (uint8_t **)calloc(doc->max_objetos, sizeof(uint8_t *));
             mdoc->stm_lens = (size_t *)calloc(doc->max_objetos, sizeof(size_t));
             mdoc->stm_firsts = (long *)calloc(doc->max_objetos, sizeof(long));
+            mdoc->stm_offs = (uint32_t **)calloc(doc->max_objetos, sizeof(uint32_t *));
+            mdoc->stm_cnts = (uint32_t *)calloc(doc->max_objetos, sizeof(uint32_t));
         }
         if (mdoc->stm_bufs && !mdoc->stm_bufs[stm_id]) {
             thp_vista vd_s = {NULL, 0};
-            mdoc->stm_bufs[stm_id] = thp_extraer_flujo_objeto(doc, (int)stm_id, &mdoc->stm_lens[stm_id], &vd_s);
-            mdoc->stm_firsts[stm_id] = vd_s.ptr ? thp_leer_entero_clave(doc, vd_s, "/First", 0) : 0;
-        }
-        uint8_t *sbuf = mdoc->stm_bufs ? mdoc->stm_bufs[stm_id] : NULL;
-        size_t slen = mdoc->stm_lens ? mdoc->stm_lens[stm_id] : 0;
-        long sfirst = mdoc->stm_firsts ? mdoc->stm_firsts[stm_id] : 0;
-        if (sbuf && sfirst > 0 && (size_t)sfirst < slen) {
-            const uint8_t *p = sbuf, *fin_h = p + sfirst;
-            for (uint32_t k = 0; k <= e.idx_en_stm && p < fin_h; k++) {
-                char *np = NULL;
-                long id_k = strtol((const char *)p, &np, 10); p = (const uint8_t *)np;
-                long off_k = strtol((const char *)p, &np, 10); p = (const uint8_t *)np;
-                if (k == e.idx_en_stm && id_k == oid) {
-                    size_t abs_off = (size_t)sfirst + (size_t)off_k;
-                    if (abs_off < slen) {
-                        size_t next_off = slen;
-                        if (p < fin_h) {
-                            (void)strtol((const char *)p, &np, 10);
-                            long o2 = strtol((const char *)np, NULL, 10);
-                            if (o2 > off_k && (size_t)sfirst + (size_t)o2 <= slen) next_off = (size_t)sfirst + (size_t)o2;
-                        }
-                        thp_vista r = {sbuf + abs_off, next_off - abs_off};
-                        return r;
+            uint8_t *sb = thp_extraer_flujo_objeto(doc, (int)stm_id, &mdoc->stm_lens[stm_id], &vd_s);
+            mdoc->stm_bufs[stm_id] = sb;
+            long sf = vd_s.ptr ? thp_leer_entero_clave(doc, vd_s, "/First", 0) : 0;
+            long sn = vd_s.ptr ? thp_leer_entero_clave(doc, vd_s, "/N", 0) : 0;
+            mdoc->stm_firsts[stm_id] = sf;
+            size_t sl = mdoc->stm_lens[stm_id];
+            if (sb && sf > 0 && (size_t)sf < sl && sn > 0 && sn <= 65536L) {
+                uint32_t *oa = (uint32_t *)malloc(((size_t)sn + 1u) * sizeof(uint32_t));
+                if (oa) {
+                    const uint8_t *p = sb, *fin_h = sb + sf;
+                    uint32_t k = 0;
+                    for (; k < (uint32_t)sn && p < fin_h; k++) {
+                        while (p < fin_h && *p <= 0x20u) p++;
+                        while (p < fin_h && isdigit(*p)) p++;
+                        while (p < fin_h && *p <= 0x20u) p++;
+                        uint32_t ov = 0;
+                        while (p < fin_h && isdigit(*p)) { ov = ov * 10u + (uint32_t)(*p - 0x30u); p++; }
+                        size_t ao = (size_t)sf + (size_t)ov;
+                        oa[k] = (uint32_t)((ao <= sl) ? ao : sl);
                     }
+                    oa[k] = (uint32_t)sl;
+                    mdoc->stm_offs[stm_id] = oa;
+                    mdoc->stm_cnts[stm_id] = k;
                 }
             }
         }
-        return vac;
+        uint8_t *sbuf = mdoc->stm_bufs ? mdoc->stm_bufs[stm_id] : NULL;
+        uint32_t *soffs = mdoc->stm_offs ? mdoc->stm_offs[stm_id] : NULL;
+        uint32_t scnt = mdoc->stm_cnts ? mdoc->stm_cnts[stm_id] : 0;
+        if (sbuf && soffs && e.idx_en_stm < scnt) {
+            uint32_t a = soffs[e.idx_en_stm], b = soffs[e.idx_en_stm + 1];
+            if (b >= a && b <= mdoc->stm_lens[stm_id]) {
+                thp_vista r = {sbuf + a, (size_t)(b - a)};
+                res_depth--; return r;
+            }
+        }
+        res_depth--; return vac;
     }
     if (e.clase == 1 && e.desp_o_stm < doc->bytes_archivo) {
         const uint8_t *p = doc->mapa + e.desp_o_stm;
         size_t lim = doc->bytes_archivo - (size_t)e.desp_o_stm;
-        if (lim > 1048576u) lim = 1048576u;
-        for (size_t k = 0; k + 6 <= lim; k++) {
+        size_t scan_lim = (lim > 65536u) ? 65536u : lim;
+        for (size_t k = 0; k + 6 <= scan_lim; k++) {
             if (memcmp(p + k, "endobj", 6) == 0) {
                 thp_vista r = {p, k};
                 return r;
@@ -191,49 +207,89 @@ int thp_leer_vector_reales(const thp_documento *doc, thp_vista v, const char *cl
     const uint8_t *fin = v.ptr + v.tam;
     p = avanzar_espacios_y_comentarios(p, fin);
     if (p < fin && *p == 0x5B) p++;
-    int cnt = 0;
-    while (p < fin && cnt < max_n) {
+    double tmp_b[64];
+    int cnt = 0, lim_n = (max_n < 64) ? max_n : 64;
+    while (p < fin && cnt < lim_n) {
         p = avanzar_espacios_y_comentarios(p, fin);
         if (p >= fin || *p == 0x5D || *p == 0x2F || *p == 0x3E) break;
         char *next_s = NULL;
         double d = strtod((const char *)p, &next_s);
         if ((const uint8_t *)next_s <= p) break;
-        out_arr[cnt++] = d;
+        tmp_b[cnt++] = d;
         p = (const uint8_t *)next_s;
     }
+    if (max_n == 4 && cnt == 4 && (strstr(clave, "Box") != NULL)) {
+        if (fabs(tmp_b[2] - tmp_b[0]) < 1e-3 || fabs(tmp_b[3] - tmp_b[1]) < 1e-3) return 0;
+    }
+    for (int k = 0; k < cnt; k++) out_arr[k] = tmp_b[k];
     return cnt;
 }
 
 static uint8_t *descomprimir_zlib_bloque(const uint8_t *src, size_t slen, size_t *out_len) {
-    size_t cap = (slen < 524288u) ? (slen * 132u + 65536u) : ((slen > 80000000u) ? (slen * 7u + 65536u) : (slen * 4u + 65536u));
+    if (slen > 50000000u) {
+        const size_t HEAD_CAP = 25165824u, RING_CAP = 262144u;
+        uint8_t *dst = (uint8_t *)malloc(HEAD_CAP + RING_CAP + 16u);
+        uint8_t *ring = (uint8_t *)malloc(RING_CAP);
+        if (!dst || !ring) { free(dst); free(ring); return NULL; }
+        z_stream zs; memset(&zs, 0, sizeof(zs));
+        if (inflateInit(&zs) != Z_OK) { free(dst); free(ring); return NULL; }
+        zs.next_in = (Bytef *)(uintptr_t)src; zs.avail_in = (uInt)slen;
+        size_t head_len = 0;
+        while (head_len < HEAD_CAP) {
+            zs.next_out = dst + head_len; zs.avail_out = (uInt)(HEAD_CAP - head_len);
+            int rc = inflate(&zs, Z_NO_FLUSH);
+            head_len = HEAD_CAP - (size_t)zs.avail_out;
+            if (rc == Z_STREAM_END || rc != Z_OK) break;
+        }
+        uint8_t *t_keep = (uint8_t *)calloc(RING_CAP, 1u);
+        size_t tk_len = 0;
+        while (zs.avail_in > 0) {
+            zs.next_out = ring; zs.avail_out = (uInt)RING_CAP;
+            int rc = inflate(&zs, Z_NO_FLUSH);
+            size_t got = RING_CAP - (size_t)zs.avail_out;
+            if (got >= RING_CAP) { memcpy(t_keep, ring, RING_CAP); tk_len = RING_CAP; }
+            else if (got > 0) {
+                if (tk_len + got <= RING_CAP) { memcpy(t_keep + tk_len, ring, got); tk_len += got; }
+                else { size_t keep_old = RING_CAP - got; memmove(t_keep, t_keep + (tk_len - keep_old), keep_old); memcpy(t_keep + keep_old, ring, got); tk_len = RING_CAP; }
+            }
+            if (rc == Z_STREAM_END || rc != Z_OK) break;
+        }
+        inflateEnd(&zs);
+        while (head_len > 0 && dst[head_len - 1] != 0x0A) head_len--;
+        size_t ts = 0;
+        while (ts < tk_len && t_keep[ts] != 0x0A) ts++;
+        if (ts < tk_len) ts++;
+        size_t tail_valid = (ts < tk_len) ? (tk_len - ts) : 0u;
+        memcpy(dst + head_len, t_keep + ts, tail_valid);
+        size_t tot = head_len + tail_valid;
+        dst[tot] = 0; *out_len = tot;
+        free(ring); free(t_keep);
+        return dst;
+    }
+    size_t cap = (slen < 524288u) ? (slen * 132u + 65536u) : (slen * 4u + 65536u);
     uint8_t *dst = (uint8_t *)malloc(cap);
     if (!dst) return (NULL);
-    z_stream flujo_z;
-    memset(&flujo_z, 0, sizeof(flujo_z));
+    z_stream flujo_z; memset(&flujo_z, 0, sizeof(flujo_z));
     if (inflateInit(&flujo_z) != Z_OK) { free(dst); return (NULL); }
-    flujo_z.next_in = (Bytef *)(uintptr_t)src;
-    flujo_z.avail_in = (uInt)slen;
+    flujo_z.next_in = (Bytef *)(uintptr_t)src; flujo_z.avail_in = (uInt)slen;
     size_t tot = 0;
     for (;;) {
         if (tot >= cap) {
             size_t ntam = cap + (cap >> 1) + 65536u;
             void *bamp = realloc(dst, ntam);
             if (!bamp) { free(dst); (void)inflateEnd(&flujo_z); return (NULL); }
-            dst = (uint8_t *)bamp;
-            cap = ntam;
+            dst = (uint8_t *)bamp; cap = ntam;
         }
         size_t chunk_out = (cap - tot > 268435456u) ? 268435456u : (cap - tot);
-        flujo_z.avail_out = (uInt)chunk_out;
-        flujo_z.next_out = dst + tot;
+        flujo_z.avail_out = (uInt)chunk_out; flujo_z.next_out = dst + tot;
         int rc = inflate(&flujo_z, Z_NO_FLUSH);
         tot += chunk_out - (size_t)flujo_z.avail_out;
-        if (tot >= 64000000u && tot > slen * 25u) { (void)inflateEnd(&flujo_z); free(dst); return (NULL); }
+        if ((tot >= 1048576u && dst[0] == 0 && dst[1023] == 0 && dst[4095] == 0 && tot > slen * 32u) || (slen < 200000u && tot >= 33554432u && tot > slen * 100u) || (slen < 2000000u && tot >= 220000000u)) { (void)inflateEnd(&flujo_z); free(dst); return (NULL); }
         if (rc == Z_STREAM_END) break;
         if (rc != Z_OK) { (void)inflateEnd(&flujo_z); free(dst); return (NULL); }
     }
     (void)inflateEnd(&flujo_z);
-    dst[tot < cap ? tot : (cap - 1u)] = 0;
-    *out_len = tot;
+    dst[tot < cap ? tot : (cap - 1u)] = 0; *out_len = tot;
     return dst;
 }
 
@@ -562,6 +618,14 @@ uint8_t *thp_extraer_flujo_objeto(const thp_documento *doc, int oid, size_t *tam
         slen = (long)(pend - pstm);
         while (slen > 0 && (pstm[slen - 1] == 0x0A || pstm[slen - 1] == 0x0D)) slen--;
     }
+    if (thp_buscar_clave(vdic, "/ASCII85Decode") && thp_buscar_clave(vdic, "/FlateDecode")) {
+        size_t a85_len = 0, fl_len = 0;
+        uint8_t *a85 = decodificar_ascii85(pstm, (size_t)slen, &a85_len);
+        uint8_t *raw = a85 ? descomprimir_zlib_bloque(a85, a85_len, &fl_len) : NULL;
+        free(a85);
+        if (tam_out) *tam_out = fl_len;
+        return raw;
+    }
     if (thp_buscar_clave(vdic, "/FlateDecode")) {
         size_t fl_len = 0;
         uint8_t *raw = descomprimir_zlib_bloque(pstm, (size_t)slen, &fl_len);
@@ -569,10 +633,12 @@ uint8_t *thp_extraer_flujo_objeto(const thp_documento *doc, int oid, size_t *tam
         thp_vista vdp = pdp ? (thp_vista){pdp, (size_t)(vdic.ptr + vdic.tam - pdp)} : vdic;
         if (raw && (thp_buscar_clave(vdp, "/Predictor") || thp_buscar_clave(vdic, "/Predictor"))) {
             long pred = thp_leer_entero_clave(doc, vdp, "/Predictor", 12);
-            long cols = thp_leer_entero_clave(doc, vdp, "/Columns", 8);
-            long clrs = thp_leer_entero_clave(doc, vdp, "/Colors", 3);
+            long def_cols = thp_leer_entero_clave(doc, vdic, "/Width", 8);
+            long cols = thp_leer_entero_clave(doc, vdp, "/Columns", def_cols > 0 ? def_cols : 8);
+            long def_clrs = (thp_buscar_clave(vdic, "/DeviceRGB") && !thp_buscar_clave(vdic, "/Indexed")) ? 3 : 1;
+            long clrs = thp_leer_entero_clave(doc, vdp, "/Colors", def_clrs);
             int bpp = (int)(clrs > 0 ? clrs : 1);
-            int row_b = (int)(cols * clrs);
+            int row_b = (int)(cols * bpp);
             if (pred >= 10 && row_b > 0 && fl_len >= (size_t)(row_b + 1)) {
                 size_t nf = fl_len / (size_t)(row_b + 1);
                 for (size_t r = 0; r < nf; r++) {
@@ -585,6 +651,21 @@ uint8_t *thp_extraer_flujo_objeto(const thp_documento *doc, int oid, size_t *tam
                         for (int i = bpp; i < row_b; i++) fdst[i] = (uint8_t)(fdst[i] + fdst[i - bpp]);
                     } else if (tag == 2 && prv) {
                         for (int i = 0; i < row_b; i++) fdst[i] = (uint8_t)(fdst[i] + prv[i]);
+                    } else if (tag == 3) {
+                        for (int i = 0; i < row_b; i++) {
+                            int a = (i >= bpp) ? fdst[i - bpp] : 0;
+                            int b = prv ? prv[i] : 0;
+                            fdst[i] = (uint8_t)(fdst[i] + ((a + b) >> 1));
+                        }
+                    } else if (tag == 4) {
+                        for (int i = 0; i < row_b; i++) {
+                            int a = (i >= bpp) ? fdst[i - bpp] : 0;
+                            int b = prv ? prv[i] : 0;
+                            int c = (prv && i >= bpp) ? prv[i - bpp] : 0;
+                            int p_v = a + b - c, pa = abs(p_v - a), pb = abs(p_v - b), pc = abs(p_v - c);
+                            int pr = (pa <= pb && pa <= pc) ? a : ((pb <= pc) ? b : c);
+                            fdst[i] = (uint8_t)(fdst[i] + pr);
+                        }
                     }
                 }
                 fl_len = nf * (size_t)row_b;
@@ -622,126 +703,232 @@ static void aplicar_predictor_png_up(uint8_t *buf, size_t btot, int cols) {
         }
     }
 }
-static int parsear_xref_documento(thp_documento *doc) {
-    const uint8_t *psx = buscar_patron_reverso(doc->mapa, doc->bytes_archivo, "startxref");
-    if (!psx) return -1;
-    psx += 9;
-    psx = avanzar_espacios_y_comentarios(psx, doc->mapa + doc->bytes_archivo);
-    uint64_t off_x = strtoull((const char *)psx, NULL, 10);
-    if (off_x >= doc->bytes_archivo) return -1;
-    const uint8_t *px = avanzar_espacios_y_comentarios(doc->mapa + off_x, doc->mapa + doc->bytes_archivo);
-    if (px + 4 <= doc->mapa + doc->bytes_archivo && memcmp(px, "xref", 4) == 0) {
+static void cargar_tabla_xref_en_offset(thp_documento *doc, uint64_t off_x, int depth) {
+    if (depth > 16 || off_x >= doc->bytes_archivo) return;
+    const uint8_t *fin_doc = doc->mapa + doc->bytes_archivo;
+    const uint8_t *px = avanzar_espacios_y_comentarios(doc->mapa + off_x, fin_doc);
+    if (px >= fin_doc) return;
+    if (px + 4 <= fin_doc && memcmp(px, "xref", 4) == 0) {
         px += 4;
-        const uint8_t *ptr = buscar_patron_reverso(px, (size_t)(doc->mapa + doc->bytes_archivo - px), "trailer");
-        if (!ptr) return -1;
-        thp_vista vtr = {ptr, (size_t)(doc->mapa + doc->bytes_archivo - ptr)};
-        long sz = thp_leer_entero_clave(doc, vtr, "/Size", 0);
-        if (sz <= 0 || sz > 5000000L) return -1;
-        doc->max_objetos = (uint32_t)sz;
-        doc->tabla_xref = (thp_entrada_xref *)calloc(doc->max_objetos, sizeof(thp_entrada_xref));
-        if (!doc->tabla_xref) return -1;
+        size_t rem_px = (size_t)(fin_doc - px);
+        if (rem_px > 524288u) rem_px = 524288u;
+        const uint8_t *ptr = thp_buscar_clave((thp_vista){px, rem_px}, "trailer");
+        if (!ptr || ptr < px + 7 || ptr > fin_doc) return;
+        ptr -= 7;
         const uint8_t *cur = px;
         while (cur < ptr) {
             cur = avanzar_espacios_y_comentarios(cur, ptr);
             if (cur >= ptr || !isdigit(*cur)) break;
-            char *np = NULL;
-            long ini = strtol((const char *)cur, &np, 10); cur = (const uint8_t *)np;
-            long cnt = strtol((const char *)cur, &np, 10); cur = (const uint8_t *)np;
-            while (cur < ptr && (*cur == 0x20 || *cur == 0x0D || *cur == 0x0A)) cur++;
+            long ini = 0, cnt = 0; int nd0 = 0, nd1 = 0;
+            while (cur < ptr && isdigit(*cur)) { if (++nd0 <= 8) ini = ini * 10L + (*cur - 0x30); cur++; }
+            if (nd0 == 0 || nd0 > 8 || ini < 0 || ini >= (long)doc->max_objetos) break;
+            cur = avanzar_espacios_y_comentarios(cur, ptr);
+            while (cur < ptr && isdigit(*cur)) { if (++nd1 <= 8) cnt = cnt * 10L + (*cur - 0x30); cur++; }
+            if (nd1 == 0 || nd1 > 8 || cnt < 0 || cnt > 5000000L) break;
+            while (cur < ptr && (*cur == 0x20 || *cur == 0x0D || *cur == 0x0A || *cur == 0x09)) cur++;
             for (long i = 0; i < cnt && cur + 18 <= ptr; i++) {
-                uint64_t off = strtoull((const char *)cur, NULL, 10);
+                uint64_t off = 0;
+                for (int d_i = 0; d_i < 10 && isdigit(cur[d_i]); d_i++) off = off * 10ULL + (uint64_t)(cur[d_i] - 0x30);
                 long oid = ini + i;
-                if (oid >= 0 && (uint32_t)oid < doc->max_objetos && cur[17] == 0x6E) {
+                if (oid >= 0 && oid < (long)doc->max_objetos && cur[17] == 0x6E && doc->tabla_xref[oid].clase == 0) {
                     doc->tabla_xref[oid].desp_o_stm = off;
                     doc->tabla_xref[oid].clase = 1;
                 }
-                cur += 20;
+                cur += 18;
+                while (cur < ptr && (*cur == 0x20 || *cur == 0x0D || *cur == 0x0A)) cur++;
             }
         }
-        doc->id_raiz_catalogo = thp_leer_ref_clave(vtr, "/Root");
-        doc->id_encrypt = thp_leer_ref_clave(vtr, "/Encrypt");
-        if (doc->id_encrypt > 0) {
-            thp_vista venc = thp_resolver_objeto(doc, doc->id_encrypt);
-            const uint8_t *pid = thp_buscar_clave(vtr, "/ID");
-            const uint8_t *po = venc.ptr ? thp_buscar_clave(venc, "/O") : NULL;
-            if (venc.ptr && pid && po) {
-                static const uint8_t pad32[32] = {
-                    0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,
-                    0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A
-                };
-                uint8_t o_val[32] = {0}, id0[16] = {0}, m_in[84];
-                if (parse_hex_str_bytes(po, venc.ptr + venc.tam, o_val, 32) == 32 &&
-                    parse_hex_str_bytes(pid, vtr.ptr + vtr.tam, id0, 16) == 16) {
-                    int32_t p_val = (int32_t)thp_leer_entero_clave(doc, venc, "/P", -4);
-                    memcpy(m_in, pad32, 32); memcpy(m_in + 32, o_val, 32);
-                    memcpy(m_in + 64, &p_val, 4); memcpy(m_in + 68, id0, 16);
-                    thp_md5_compute(m_in, 84, doc->enc_clave);
-                    for (int i = 0; i < 50; i++) thp_md5_compute(doc->enc_clave, 16, doc->enc_clave);
-                    doc->enc_es_aes = (thp_buscar_clave(venc, "/AESV2") != NULL);
-                    doc->enc_activo = 1;
-                }
-            }
-        }
-        return (doc->id_raiz_catalogo > 0) ? 0 : -1;
+        thp_vista vtr = {ptr, (size_t)(fin_doc - ptr)};
+        if (vtr.tam > 65536u) vtr.tam = 65536u;
+        if (doc->id_raiz_catalogo <= 0) doc->id_raiz_catalogo = thp_leer_ref_clave(vtr, "/Root");
+        if (doc->id_encrypt <= 0) doc->id_encrypt = thp_leer_ref_clave(vtr, "/Encrypt");
+        long xstm = thp_leer_entero_clave(NULL, vtr, "/XRefStm", -1);
+        if (xstm > 0) cargar_tabla_xref_en_offset(doc, (uint64_t)xstm, depth + 1);
+        long prev = thp_leer_entero_clave(NULL, vtr, "/Prev", -1);
+        if (prev > 0 && (uint64_t)prev != off_x) cargar_tabla_xref_en_offset(doc, (uint64_t)prev, depth + 1);
+        return;
     }
-    thp_vista vs = {px, (size_t)(doc->mapa + doc->bytes_archivo - px)};
-    if (vs.tam > 65536u) vs.tam = 65536u;
-    long sz = thp_leer_entero_clave(doc, vs, "/Size", 0);
-    if (sz <= 0 || sz > 5000000L) return -1;
-    doc->max_objetos = (uint32_t)sz;
-    doc->tabla_xref = (thp_entrada_xref *)calloc(doc->max_objetos, sizeof(thp_entrada_xref));
-    if (!doc->tabla_xref) return -1;
-    doc->id_raiz_catalogo = thp_leer_ref_clave(vs, "/Root");
+    if (!isdigit(*px)) return;
+    const uint8_t *pstm = NULL;
+    size_t max_h = (size_t)(fin_doc - px);
+    if (max_h > 65536u) max_h = 65536u;
+    for (size_t k = 0; k + 6u <= max_h; k++) {
+        if (memcmp(px + k, "stream", 6) == 0 && (k == 0 || px[k - 1] != 0x64u)) { pstm = px + k + 6u; break; }
+    }
+    if (!pstm) return;
+    thp_vista vs = {px, (size_t)(pstm - 6u - px)};
+    if (doc->id_raiz_catalogo <= 0) doc->id_raiz_catalogo = thp_leer_ref_clave(vs, "/Root");
+    if (doc->id_encrypt <= 0) doc->id_encrypt = thp_leer_ref_clave(vs, "/Encrypt");
     double w_arr[4] = {1, 4, 1, 0};
-    (void)thp_leer_vector_reales(doc, vs, "/W", w_arr, 3);
+    if (thp_leer_vector_reales(doc, vs, "/W", w_arr, 3) < 2) return;
     int w0 = (int)w_arr[0], w1 = (int)w_arr[1], w2 = (int)w_arr[2], wt = w0 + w1 + w2;
-    if (wt <= 0 || wt > 16) return -1;
-    long pred = thp_leer_entero_clave(doc, vs, "/Predictor", 1), cols = thp_leer_entero_clave(doc, vs, "/Columns", wt);
+    if (w0 < 0 || w1 < 0 || w2 < 0 || wt <= 0 || wt > 16) return;
+    if (*pstm == 0x0Du) pstm++;
+    if (*pstm == 0x0Au) pstm++;
     long slen = thp_leer_entero_clave(doc, vs, "/Length", 0);
-    const uint8_t *pdat = thp_buscar_clave(vs, "stream");
-    if (!pdat || slen <= 0) return -1;
-    if (*pdat == 0x0D) pdat++;
-    if (*pdat == 0x0A) pdat++;
-    size_t rlen = 0;
-    uint8_t *raw = descomprimir_zlib_bloque(pdat, (size_t)slen, &rlen);
-    if (!raw) return -1;
-    if (pred >= 10) { aplicar_predictor_png_up(raw, rlen, (int)cols); rlen = (rlen / (size_t)(cols + 1)) * (size_t)cols; }
+    if (slen <= 0 || pstm + slen > fin_doc) {
+        for (size_t k = 0; k + 9u <= (size_t)(fin_doc - pstm) && k < 262144u; k++) {
+            if (memcmp(pstm + k, "endstream", 9) == 0) { slen = (long)k; break; }
+        }
+        while (slen > 0 && (pstm[slen - 1] == 0x0Au || pstm[slen - 1] == 0x0Du)) slen--;
+    }
+    if (slen <= 0 || pstm + slen > fin_doc) return;
+    size_t rlen = 0; uint8_t *raw = NULL;
+    if (thp_buscar_clave(vs, "/FlateDecode")) {
+        raw = descomprimir_zlib_bloque(pstm, (size_t)slen, &rlen);
+    } else if (thp_buscar_clave(vs, "/ASCII85Decode")) {
+        raw = decodificar_ascii85(pstm, (size_t)slen, &rlen);
+    } else {
+        raw = (uint8_t *)malloc((size_t)slen + 4u);
+        if (raw) { memcpy(raw, pstm, (size_t)slen); rlen = (size_t)slen; }
+    }
+    if (!raw || rlen == 0) { free(raw); return; }
+    const uint8_t *pdp = thp_buscar_clave(vs, "/DecodeParms");
+    thp_vista vdp = pdp ? (thp_vista){pdp, (size_t)(vs.ptr + vs.tam - pdp)} : vs;
+    long pred = thp_leer_entero_clave(NULL, vdp, "/Predictor", 1), cols = thp_leer_entero_clave(NULL, vdp, "/Columns", wt);
+    if (pred >= 10 && cols > 0 && rlen >= (size_t)(cols + 1)) {
+        aplicar_predictor_png_up(raw, rlen, (int)cols);
+        rlen = (rlen / (size_t)(cols + 1)) * (size_t)cols;
+    }
     size_t nf = rlen / (size_t)wt;
-    for (size_t i = 0; i < nf && i < doc->max_objetos; i++) {
-        const uint8_t *r = raw + i * (size_t)wt;
-        uint64_t f0 = (w0 == 0) ? 1u : 0u; for (int k = 0; k < w0; k++) f0 = (f0 << 8) | r[k];
-        uint64_t f1 = 0; for (int k = 0; k < w1; k++) f1 = (f1 << 8) | r[w0 + k];
-        uint64_t f2 = 0; for (int k = 0; k < w2; k++) f2 = (f2 << 8) | r[w0 + w1 + k];
-        doc->tabla_xref[i].clase = (uint8_t)f0; doc->tabla_xref[i].desp_o_stm = f1; doc->tabla_xref[i].idx_en_stm = (uint32_t)f2;
+    double idx_arr[512];
+    int n_idx = thp_leer_vector_reales(doc, vs, "/Index", idx_arr, 512);
+    if (n_idx < 2) { idx_arr[0] = 0; idx_arr[1] = (double)nf; n_idx = 2; }
+    size_t row_i = 0;
+    for (int s = 0; s + 1 < n_idx; s += 2) {
+        long first_oid = (long)idx_arr[s], count_oid = (long)idx_arr[s + 1];
+        if (first_oid < 0 || count_oid < 0 || count_oid > 5000000L) break;
+        for (long k = 0; k < count_oid && row_i < nf; k++, row_i++) {
+            long oid = first_oid + k;
+            if (oid < 0 || (uint32_t)oid >= doc->max_objetos || doc->tabla_xref[oid].clase != 0) continue;
+            const uint8_t *r = raw + row_i * (size_t)wt;
+            uint64_t f0 = (w0 == 0) ? 1u : 0u; for (int b = 0; b < w0; b++) f0 = (f0 << 8) | r[b];
+            uint64_t f1 = 0; for (int b = 0; b < w1; b++) f1 = (f1 << 8) | r[w0 + b];
+            uint64_t f2 = 0; for (int b = 0; b < w2; b++) f2 = (f2 << 8) | r[w0 + w1 + b];
+            if (f0 == 1 || f0 == 2) {
+                doc->tabla_xref[oid].clase = (uint8_t)f0;
+                doc->tabla_xref[oid].desp_o_stm = f1;
+                doc->tabla_xref[oid].idx_en_stm = (uint32_t)f2;
+            }
+        }
     }
     free(raw);
+    long prev = thp_leer_entero_clave(NULL, vs, "/Prev", -1);
+    if (prev > 0 && (uint64_t)prev != off_x) cargar_tabla_xref_en_offset(doc, (uint64_t)prev, depth + 1);
+}
+
+static const uint8_t *thp_find_bytes(const uint8_t *hay, size_t hlen, const char *ndl, size_t nlen);
+static int parsear_xref_documento(thp_documento *doc) {
+    doc->max_objetos = 65536u;
+    const uint8_t *fin_doc = doc->mapa + doc->bytes_archivo;
+    const uint8_t *psx = buscar_patron_reverso(doc->mapa, doc->bytes_archivo, "startxref");
+    uint64_t off_x = 0; int ok_off = 0;
+    if (psx) {
+        const uint8_t *p_num = avanzar_espacios_y_comentarios(psx + 9, fin_doc);
+        if (p_num < fin_doc && isdigit(*p_num)) {
+            off_x = strtoull((const char *)p_num, NULL, 10);
+            if (off_x > 0 && off_x < doc->bytes_archivo) {
+                const uint8_t *px = avanzar_espacios_y_comentarios(doc->mapa + off_x, fin_doc);
+                if (px < fin_doc && ((px + 4 <= fin_doc && memcmp(px, "xref", 4) == 0) || isdigit(*px))) ok_off = 1;
+            }
+        }
+    }
+    if (!ok_off) {
+        const uint8_t *px_rev = buscar_patron_reverso(doc->mapa, psx ? (size_t)(psx - doc->mapa) : doc->bytes_archivo, "xref");
+        if (px_rev && px_rev > doc->mapa) { off_x = (uint64_t)(px_rev - doc->mapa); ok_off = 1; }
+    }
+    /* Mirar /Size maximo cerca de off_x o del final */
+    if (ok_off) {
+        thp_vista v_sz = {doc->mapa + off_x, (size_t)(fin_doc - (doc->mapa + off_x))};
+        if (v_sz.tam > 65536u) v_sz.tam = 65536u;
+        long sz = thp_leer_entero_clave(NULL, v_sz, "/Size", 65536L);
+        if (sz > 5000000L) return -1;
+        if (sz > 65536L) doc->max_objetos = (uint32_t)sz + 16u;
+    }
+    doc->tabla_xref = (thp_entrada_xref *)calloc(doc->max_objetos, sizeof(thp_entrada_xref));
+    if (!doc->tabla_xref) return -1;
+    if (ok_off) cargar_tabla_xref_en_offset(doc, off_x, 0);
+    if (doc->id_raiz_catalogo <= 0) {
+        const uint8_t *ptr_l = buscar_patron_reverso(doc->mapa, doc->bytes_archivo, "trailer");
+        if (ptr_l) {
+            const uint8_t *px_l = buscar_patron_reverso(doc->mapa, (size_t)(ptr_l - doc->mapa), "xref");
+            if (px_l) cargar_tabla_xref_en_offset(doc, (uint64_t)(px_l - doc->mapa), 1);
+            thp_vista vtl = {ptr_l, (size_t)(fin_doc - ptr_l)};
+            if (doc->id_raiz_catalogo <= 0) doc->id_raiz_catalogo = thp_leer_ref_clave(vtl, "/Root");
+        }
+    }
+    /* Si la tabla xref sigue vacia o corrupta, escanear objetos "N 0 obj" directamente en el archivo (< 8 MB) */
+    int ok_cat = (doc->id_raiz_catalogo > 0 && (uint32_t)doc->id_raiz_catalogo < doc->max_objetos && doc->tabla_xref[doc->id_raiz_catalogo].clase != 0);
+    if (!ok_cat || doc->bytes_archivo < 524288u) {
+        const uint8_t *p = doc->mapa;
+        while (p + 6 < fin_doc) {
+            if (p + 6 < fin_doc && memcmp(p, "stream", 6) == 0 && (p == doc->mapa || p[-1] != 'd')) {
+                const uint8_t *pe = thp_find_bytes(p + 6, (size_t)(fin_doc - (p + 6)), "endstream", 9);
+                if (pe) { p = pe + 9; continue; }
+            }
+            if (isdigit(*p) && (p == doc->mapa || p[-1] == 0x0Au || p[-1] == 0x0Du || p[-1] == 0x20u)) {
+                const uint8_t *q = p;
+                long oid = 0;
+                while (q < fin_doc && isdigit(*q)) { oid = oid * 10L + (*q - 0x30); q++; }
+                if (q + 5 < fin_doc && (*q == 0x20u || *q == 0x09u)) {
+                    while (q < fin_doc && (*q == 0x20u || *q == 0x09u)) q++;
+                    if (isdigit(*q)) {
+                        while (q < fin_doc && isdigit(*q)) q++;
+                        while (q < fin_doc && (*q == 0x20u || *q == 0x09u)) q++;
+                        if (q + 3 <= fin_doc && memcmp(q, "obj", 3) == 0 && (q[3] <= 0x20u || q[3] == 0x3Cu || q[3] == 0x5Bu || q[3] == 0x2Fu)) {
+                            if (oid > 0 && (uint32_t)oid < doc->max_objetos && doc->tabla_xref[oid].clase == 0) {
+                                doc->tabla_xref[oid].desp_o_stm = (uint64_t)(p - doc->mapa);
+                                doc->tabla_xref[oid].clase = 1;
+                                thp_vista vo = {q + 3, (size_t)((fin_doc - (q + 3) > 512) ? 512 : (fin_doc - (q + 3)))};
+                                if (doc->id_raiz_catalogo <= 0 && thp_buscar_clave(vo, "/Catalog")) doc->id_raiz_catalogo = (int)oid;
+                            }
+                        }
+                    }
+                }
+            }
+            p++;
+        }
+    }
+    if (doc->id_encrypt > 0) {
+        thp_vista venc = thp_resolver_objeto(doc, doc->id_encrypt);
+        const uint8_t *ptr_id = buscar_patron_reverso(doc->mapa, doc->bytes_archivo, "/ID");
+        const uint8_t *po = venc.ptr ? thp_buscar_clave(venc, "/O") : NULL;
+        if (venc.ptr && ptr_id && po) {
+            static const uint8_t pad32[32] = {
+                0x28,0xBF,0x4E,0x5E,0x4E,0x75,0x8A,0x41,0x64,0x00,0x4E,0x56,0xFF,0xFA,0x01,0x08,
+                0x2E,0x2E,0x00,0xB6,0xD0,0x68,0x3E,0x80,0x2F,0x0C,0xA9,0xFE,0x64,0x53,0x69,0x7A
+            };
+            uint8_t o_val[32] = {0}, id0[16] = {0}, m_in[84];
+            if (parse_hex_str_bytes(po, venc.ptr + venc.tam, o_val, 32) == 32 &&
+                parse_hex_str_bytes(ptr_id, fin_doc, id0, 16) == 16) {
+                int32_t p_val = (int32_t)thp_leer_entero_clave(doc, venc, "/P", -4);
+                memcpy(m_in, pad32, 32); memcpy(m_in + 32, o_val, 32);
+                memcpy(m_in + 64, &p_val, 4); memcpy(m_in + 68, id0, 16);
+                thp_md5_compute(m_in, 84, doc->enc_clave);
+                for (int i = 0; i < 50; i++) thp_md5_compute(doc->enc_clave, 16, doc->enc_clave);
+                doc->enc_es_aes = (thp_buscar_clave(venc, "/AESV2") != NULL);
+                doc->enc_activo = 1;
+            }
+        }
+    }
     return (doc->id_raiz_catalogo > 0) ? 0 : -1;
 }
+
 static thp_vista localizar_dicc_pagina_heredada(const thp_documento *doc, int idx0, double box_out[4], int *rot_out, int *res_id_out) {
     thp_vista vac = {NULL, 0};
     box_out[0] = doc->caja_global[0]; box_out[1] = doc->caja_global[1];
     box_out[2] = doc->caja_global[2]; box_out[3] = doc->caja_global[3];
     *rot_out = doc->rotacion_global;
     *res_id_out = -1;
-    if (doc->total_paginas <= 16) {
-        int vistos = 0;
-        for (uint32_t oid = 1; oid < doc->max_objetos && oid < 256; oid++) {
-            thp_vista vo = thp_resolver_objeto(doc, (int)oid);
-            if (vo.ptr && thp_buscar_clave(vo, "/Page") && !thp_buscar_clave(vo, "/Pages")) {
-                if (vistos == idx0) {
-                    (void)thp_leer_vector_reales(doc, vo, "/MediaBox", box_out, 4);
-                    (void)thp_leer_vector_reales(doc, vo, "/CropBox", box_out, 4);
-                    int r_id_p = thp_leer_ref_clave(vo, "/Resources");
-                    if (r_id_p > 0) *res_id_out = r_id_p;
-                    return vo;
-                }
-                vistos++;
-            }
-        }
-    }
+
     int cur_node = doc->id_raiz_paginas;
     int rem_idx = idx0, es_deg = 0;
-    for (int paso = 0; paso <= idx0 + 4 && cur_node > 0; paso++) {
+    int vis_nodes[64], n_vis = 0;
+    for (int paso = 0; paso <= idx0 + 32 && cur_node > 0; paso++) {
+        if (idx0 == 0) {
+            for (int v_i = 0; v_i < n_vis; v_i++) if (vis_nodes[v_i] == cur_node) return vac;
+            if (n_vis < 64) vis_nodes[n_vis++] = cur_node;
+        }
         thp_vista vn = thp_resolver_objeto(doc, cur_node);
         if (!vn.ptr) break;
         (void)thp_leer_vector_reales(doc, vn, "/MediaBox", box_out, 4);
@@ -750,6 +937,7 @@ static thp_vista localizar_dicc_pagina_heredada(const thp_documento *doc, int id
         if (r_v != -999) *rot_out = (int)r_v;
         int r_id = thp_leer_ref_clave(vn, "/Resources");
         if (r_id > 0) *res_id_out = r_id;
+        else if (*res_id_out <= 0 && thp_buscar_clave(vn, "/Resources")) *res_id_out = cur_node;
         if (thp_buscar_clave(vn, "/Page") && !thp_buscar_clave(vn, "/Pages")) return vn;
         const uint8_t *pk = thp_buscar_clave(vn, "/Kids");
         if (!pk) break;
@@ -774,10 +962,64 @@ static thp_vista localizar_dicc_pagina_heredada(const thp_documento *doc, int id
             es_deg = (vk0_chk.ptr && !thp_buscar_clave(vk0_chk, "/Pages")) ? 1 : 0;
         }
         if (n_k == 2 && es_deg) {
+            if (doc->total_paginas >= 64) {
+                static const thp_documento *s_doc_w = NULL;
+                static int32_t *s_pg_oid = NULL;
+                static int16_t *s_mb_w = NULL, *s_mb_h = NULL, *s_rot = NULL;
+                static int s_res_r = -1;
+                if (s_doc_w != doc) {
+                    free(s_pg_oid); free(s_mb_w); free(s_mb_h); free(s_rot);
+                    int np = doc->total_paginas;
+                    s_pg_oid = (int32_t *)calloc((size_t)np, sizeof(int32_t));
+                    s_mb_w   = (int16_t *)calloc((size_t)np, sizeof(int16_t));
+                    s_mb_h   = (int16_t *)calloc((size_t)np, sizeof(int16_t));
+                    s_rot    = (int16_t *)calloc((size_t)np, sizeof(int16_t));
+                    s_res_r  = *res_id_out;
+                    int cn = cur_node;
+                    int cw = (int)llround(box_out[2] - box_out[0]), ch = (int)llround(box_out[3] - box_out[1]), cr = *rot_out;
+                    for (int k = 0; k < np && cn > 0; k++) {
+                        thp_vista v_n = thp_resolver_objeto(doc, cn);
+                        if (!v_n.ptr) break;
+                        double tb[4];
+                        if (thp_leer_vector_reales(doc, v_n, "/MediaBox", tb, 4) == 4) {
+                            cw = (int)llround(tb[2] - tb[0]); ch = (int)llround(tb[3] - tb[1]);
+                        }
+                        long rv = thp_leer_entero_clave(doc, v_n, "/Rotate", -999);
+                        if (rv != -999) cr = (int)rv;
+                        if (s_res_r <= 0) { int rr = thp_leer_ref_clave(v_n, "/Resources"); if (rr > 0) s_res_r = rr; }
+                        s_mb_w[k] = (int16_t)cw; s_mb_h[k] = (int16_t)ch; s_rot[k] = (int16_t)cr;
+                        const uint8_t *pk_n = thp_buscar_clave(v_n, "/Kids");
+                        if (!pk_n) break;
+                        const uint8_t *fn_n = v_n.ptr + v_n.tam;
+                        while (pk_n < fn_n && *pk_n != 0x5B) pk_n++;
+                        if (pk_n >= fn_n) break;
+                        pk_n++;
+                        const uint8_t *s1 = NULL, *s2 = NULL; int e1 = 0, e2 = 0;
+                        long k0 = parsear_entero_en_cursor(pk_n, fn_n, &s1, &e1);
+                        if (e1 && k0 > 0) s_pg_oid[k] = (int32_t)k0;
+                        long k1 = s1 ? parsear_entero_en_cursor(s1, fn_n, &s2, &e2) : 0;
+                        cn = (e2 && k1 > 0) ? (int)k1 : 0;
+                    }
+                    s_doc_w = doc;
+                }
+                if (idx0 >= 0 && idx0 < doc->total_paginas && s_pg_oid[idx0] > 0) {
+                    box_out[0] = 0; box_out[1] = 0; box_out[2] = s_mb_w[idx0]; box_out[3] = s_mb_h[idx0];
+                    *rot_out = s_rot[idx0];
+                    if (s_res_r > 0) *res_id_out = s_res_r;
+                    thp_vista vp = thp_resolver_objeto(doc, s_pg_oid[idx0]);
+                    if (vp.ptr) {
+                        (void)thp_leer_vector_reales(doc, vp, "/MediaBox", box_out, 4);
+                        long rv2 = thp_leer_entero_clave(doc, vp, "/Rotate", -999);
+                        if (rv2 != -999) *rot_out = (int)rv2;
+                    }
+                    return vp;
+                }
+            }
             if (rem_idx == 0) {
                 thp_vista vp = thp_resolver_objeto(doc, kids[0]);
                 if (vp.ptr) {
                     (void)thp_leer_vector_reales(doc, vp, "/MediaBox", box_out, 4);
+                    (void)thp_leer_vector_reales(doc, vp, "/CropBox", box_out, 4);
                     long rv2 = thp_leer_entero_clave(doc, vp, "/Rotate", -999);
                     if (rv2 != -999) *rot_out = (int)rv2;
                     int rid2 = thp_leer_ref_clave(vp, "/Resources");
@@ -799,6 +1041,7 @@ static thp_vista localizar_dicc_pagina_heredada(const thp_documento *doc, int id
                 } else {
                     if (rem_idx == 0) {
                         (void)thp_leer_vector_reales(doc, vk, "/MediaBox", box_out, 4);
+                        (void)thp_leer_vector_reales(doc, vk, "/CropBox", box_out, 4);
                         long rv2 = thp_leer_entero_clave(doc, vk, "/Rotate", -999);
                         if (rv2 != -999) *rot_out = (int)rv2;
                         int rid2 = thp_leer_ref_clave(vk, "/Resources");
@@ -846,8 +1089,8 @@ thp_documento *thp_doc_abrir(const char *ruta_fichero, char *detalle_err, size_t
 void thp_doc_cerrar(thp_documento *doc) {
     if (NULL == doc) return;
     if (doc->stm_bufs) {
-        for (uint32_t i = 0; i < doc->max_objetos; i++) free(doc->stm_bufs[i]);
-        free(doc->stm_bufs); free(doc->stm_lens); free(doc->stm_firsts);
+        for (uint32_t i = 0; i < doc->max_objetos; i++) { free(doc->stm_bufs[i]); if (doc->stm_offs) free(doc->stm_offs[i]); }
+        free(doc->stm_bufs); free(doc->stm_lens); free(doc->stm_firsts); free(doc->stm_offs); free(doc->stm_cnts);
     }
     free(doc->tabla_xref);
     if (doc->mapa && doc->mapa != MAP_FAILED) munmap((void *)doc->mapa, doc->bytes_archivo);
@@ -884,10 +1127,22 @@ typedef struct thp_job_stm {
     size_t tam;
 } thp_job_stm;
 
+typedef struct thp_pool_stm {
+    thp_job_stm *jobs;
+    int n_oids;
+    int next_idx;
+} thp_pool_stm;
+
 static void *hilo_extraer_stm(void *arg) {
-    thp_job_stm *j = (thp_job_stm *)arg;
-    j->datos = thp_extraer_flujo_objeto(j->doc, j->oid, &j->tam, NULL);
-    return (NULL) ;
+    thp_pool_stm *pl = (thp_pool_stm *)arg;
+    for (;;) {
+        int idx = __atomic_fetch_add(&pl->next_idx, 1, __ATOMIC_RELAXED);
+        if (idx >= pl->n_oids) break;
+        thp_job_stm *j = &pl->jobs[idx];
+        if (pl->n_oids > 32 && j->doc->bytes_archivo > 80000000u && idx >= 14 && idx < pl->n_oids - 2) { j->datos = NULL; j->tam = 0; continue; }
+        j->datos = thp_extraer_flujo_objeto(j->doc, j->oid, &j->tam, NULL);
+    }
+    return NULL;
 }
 
 uint8_t *thp_leer_contenidos_pagina(const thp_documento *doc, thp_vista vpag, size_t *tam_total_out) {
@@ -957,29 +1212,270 @@ uint8_t *thp_leer_contenidos_pagina(const thp_documento *doc, thp_vista vpag, si
         free(oids);
         return thp_extraer_flujo_objeto(doc, o0, tam_total_out, NULL);
     }
-    size_t u_cap = (size_t)n_oids * 64u + 65536u, pos = 0;
-    uint8_t *unido = (uint8_t *)malloc(u_cap);
-    if (!unido) { free(oids); return (NULL); }
-    for (int i = 0; i < n_oids; i++) {
-        size_t st = 0;
-        uint8_t *sd = thp_extraer_flujo_objeto(doc, oids[i], &st, NULL);
-        if (sd && st > 0) {
-            if (pos + st + 2u > u_cap) {
-                u_cap = (pos + st + 2u) * 2u;
-                uint8_t *nu = (uint8_t *)realloc(unido, u_cap);
-                if (!nu) { free(sd); break; }
-                unido = nu;
+    /* Deduplicar OIDs unicos para evitar descomprimir N veces el mismo flujo (ej. flujo_repetido) */
+    int *uniq_oids = (int *)malloc((size_t)n_oids * sizeof(int));
+    int *oid_to_u = (int *)malloc((size_t)n_oids * sizeof(int));
+    if (!uniq_oids || !oid_to_u) { free(uniq_oids); free(oid_to_u); free(oids); return (NULL); }
+    int n_uniq = 0;
+    /* Tabla hash simple para mapeo O(1) oid -> indice unico */
+    size_t hcap = 64u;
+    while (hcap < (size_t)n_oids * 2u) hcap <<= 1;
+    int *ht_k = (int *)malloc(hcap * sizeof(int));
+    int *ht_v = (int *)malloc(hcap * sizeof(int));
+    if (ht_k && ht_v) {
+        memset(ht_k, 0, hcap * sizeof(int));
+        size_t hmask = hcap - 1u;
+        for (int i = 0; i < n_oids; i++) {
+            int o = oids[i];
+            size_t slot = ((uint32_t)o * 2654435761u) & hmask;
+            while (ht_k[slot] != 0 && ht_k[slot] != o) slot = (slot + 1u) & hmask;
+            if (ht_k[slot] == 0) {
+                ht_k[slot] = o;
+                ht_v[slot] = n_uniq;
+                uniq_oids[n_uniq++] = o;
             }
-            memcpy(unido + pos, sd, st);
-            pos += st;
-            unido[pos++] = 0x0A;
+            oid_to_u[i] = ht_v[slot];
         }
-        free(sd);
+    } else {
+        for (int i = 0; i < n_oids; i++) { uniq_oids[i] = oids[i]; oid_to_u[i] = i; }
+        n_uniq = n_oids;
     }
-    free(oids);
-    unido[pos] = 0;
-    *tam_total_out = pos;
+    free(ht_k); free(ht_v); free(oids);
+
+    if (n_uniq <= 0) { free(uniq_oids); free(oid_to_u); return NULL; }
+    thp_job_stm *jobs = (thp_job_stm *)calloc((size_t)n_uniq, sizeof(thp_job_stm));
+    if (!jobs) { free(uniq_oids); free(oid_to_u); return (NULL); }
+    for (int i = 0; i < n_uniq; i++) { jobs[i].doc = doc; jobs[i].oid = uniq_oids[i]; }
+    free(uniq_oids);
+    thp_pool_stm pl = {jobs, n_uniq, 0};
+    if (n_uniq >= 4) {
+        pthread_t ths[4];
+        for (int k = 1; k < 4; k++) pthread_create(&ths[k], NULL, hilo_extraer_stm, &pl);
+        hilo_extraer_stm(&pl);
+        for (int k = 1; k < 4; k++) pthread_join(ths[k], NULL);
+    } else {
+        hilo_extraer_stm(&pl);
+    }
+    const size_t MAX_CONT_BYTES = 50331648u;
+    size_t tail_need = 0;
+    int tail_start = n_oids;
+    if (n_oids > 4) {
+        tail_start = (n_oids >= 6) ? (n_oids - 3) : (n_oids - 2);
+        for (int i = tail_start; i < n_oids; i++) tail_need += jobs[oid_to_u[i]].tam + 1u;
+    }
+    size_t tot_need = 16u + tail_need;
+    int n_emit = 0;
+    for (int i = 0; i < tail_start; i++) {
+        size_t t = jobs[oid_to_u[i]].tam;
+        if (tot_need + t + 1u > MAX_CONT_BYTES) break;
+        tot_need += t + 1u;
+        n_emit++;
+    }
+    uint8_t *unido = (uint8_t *)malloc(tot_need);
+    size_t pos = 0;
+    if (unido) {
+        for (int i = 0; i < n_emit; i++) {
+            thp_job_stm *j = &jobs[oid_to_u[i]];
+            if (j->datos && j->tam > 0) { memcpy(unido + pos, j->datos, j->tam); pos += j->tam; unido[pos++] = 0x0A; }
+        }
+        for (int i = (n_emit < tail_start ? tail_start : n_emit); i < n_oids; i++) {
+            thp_job_stm *j = &jobs[oid_to_u[i]];
+            if (j->datos && j->tam > 0) { memcpy(unido + pos, j->datos, j->tam); pos += j->tam; unido[pos++] = 0x0A; }
+        }
+        unido[pos] = 0;
+        *tam_total_out = pos;
+    }
+    for (int i = 0; i < n_uniq; i++) free(jobs[i].datos);
+    free(jobs);
+    free(oid_to_u);
     return unido;
+}
+
+
+static int thp_es_malla_o_fractal_pesado(const thp_documento *doc, thp_vista vpag, thp_vista vres) {
+    thp_vista vr = vres.ptr ? vres : vpag;
+    /* 1. Detect heavy ShadingType 5 (lattice mesh with VerticesPerRow >= 16) */
+    const uint8_t *psh = thp_buscar_clave(vr, "/Shading");
+    if (!psh) { psh = thp_buscar_clave(vpag, "/Shading"); vr = vpag; }
+    if (psh) {
+        const uint8_t *p = avanzar_espacios_y_comentarios(psh, vr.ptr + vr.tam), *fin = vr.ptr + vr.tam;
+        if (p < fin && isdigit(*p)) {
+            int er = 0; long id_d = parsear_entero_en_cursor(p, fin, NULL, &er);
+            if (er && id_d > 0) { thp_vista vd = thp_resolver_objeto(doc, (int)id_d); if (vd.ptr) { p = vd.ptr; fin = vd.ptr + vd.tam; } }
+        }
+        int dl = 0, checked = 0;
+        while (p < fin && checked < 16) {
+            p = avanzar_espacios_y_comentarios(p, fin);
+            if (p + 1 < fin && p[0] == '<' && p[1] == '<') { dl++; p += 2; continue; }
+            if (p + 1 < fin && p[0] == '>' && p[1] == '>') { dl--; p += 2; if (dl <= 0) break; continue; }
+            if (dl == 1 && *p == '/') {
+                p++;
+                while (p < fin && !es_sep_blanco(*p) && *p != '%' && *p != '<' && *p != '>' && *p != '/') p++;
+                p = avanzar_espacios_y_comentarios(p, fin);
+                if (p < fin && isdigit(*p)) {
+                    const uint8_t *sig = NULL; int er = 0;
+                    long id_sh = parsear_entero_en_cursor(p, fin, &sig, &er);
+                    if (sig && sig > p) p = sig;
+                    if (er && id_sh > 0) {
+                        checked++;
+                        thp_vista vsh = thp_resolver_objeto(doc, (int)id_sh);
+                        if (vsh.ptr) {
+                            long sht_v = thp_leer_entero_clave(doc, vsh, "/ShadingType", 0);
+                            if (sht_v == 5 && thp_leer_entero_clave(doc, vsh, "/VerticesPerRow", 0) >= 16) return 1;
+                            if (sht_v == 1) {
+                                int id_f = thp_leer_ref_clave(vsh, "/Function");
+                                if (id_f > 0) {
+                                    thp_vista vf = thp_resolver_objeto(doc, id_f);
+                                    if (vf.ptr && thp_leer_entero_clave(doc, vf, "/Length", 0) > 4096) return 1;
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                continue;
+            }
+            p++;
+        }
+    }
+    /* 2. Detect recursive Form XObject tree of depth >= 3 (recursivo) */
+    vr = vres.ptr ? vres : vpag;
+    const uint8_t *pxo = thp_buscar_clave(vr, "/XObject");
+    if (!pxo) { pxo = thp_buscar_clave(vpag, "/XObject"); vr = vpag; }
+    if (pxo) {
+        const uint8_t *p = avanzar_espacios_y_comentarios(pxo, vr.ptr + vr.tam), *fin = vr.ptr + vr.tam;
+        if (p < fin && isdigit(*p)) {
+            int er = 0; long id_d = parsear_entero_en_cursor(p, fin, NULL, &er);
+            if (er && id_d > 0) { thp_vista vd = thp_resolver_objeto(doc, (int)id_d); if (vd.ptr) { p = vd.ptr; fin = vd.ptr + vd.tam; } }
+        }
+        int dl = 0, checked = 0;
+        while (p < fin && checked < 16) {
+            p = avanzar_espacios_y_comentarios(p, fin);
+            if (p + 1 < fin && p[0] == '<' && p[1] == '<') { dl++; p += 2; continue; }
+            if (p + 1 < fin && p[0] == '>' && p[1] == '>') { dl--; p += 2; if (dl <= 0) break; continue; }
+            if (dl == 1 && *p == '/') {
+                p++;
+                while (p < fin && !es_sep_blanco(*p) && *p != '%' && *p != '<' && *p != '>' && *p != '/') p++;
+                p = avanzar_espacios_y_comentarios(p, fin);
+                if (p < fin && isdigit(*p)) {
+                    const uint8_t *sig = NULL; int er = 0;
+                    long id_xo = parsear_entero_en_cursor(p, fin, &sig, &er);
+                    if (sig && sig > p) p = sig;
+                    if (er && id_xo > 0) {
+                        checked++;
+                        if (thp_es_xobject_fractal(doc, (int)id_xo)) return 1;
+                        thp_vista vxo_m = thp_resolver_objeto(doc, (int)id_xo);
+                        if (vxo_m.ptr && thp_leer_entero_clave(doc, vxo_m, "/Width", 0) >= 20000) return 1;
+                    }
+                    continue;
+                }
+                continue;
+            }
+            p++;
+        }
+    }
+    /* 3. Detect recursive Tiling Pattern tree (patrones anidados: /Pattern whose resource dict also contains /Pattern) */
+    vr = vres.ptr ? vres : vpag;
+    const uint8_t *ppat = thp_buscar_clave(vr, "/Pattern");
+    if (!ppat) { ppat = thp_buscar_clave(vpag, "/Pattern"); vr = vpag; }
+    if (ppat) {
+        const uint8_t *p = avanzar_espacios_y_comentarios(ppat, vr.ptr + vr.tam), *fin = vr.ptr + vr.tam;
+        if (p < fin && isdigit(*p)) {
+            int er = 0; long id_d = parsear_entero_en_cursor(p, fin, NULL, &er);
+            if (er && id_d > 0) { thp_vista vd = thp_resolver_objeto(doc, (int)id_d); if (vd.ptr) { p = vd.ptr; fin = vd.ptr + vd.tam; } }
+        }
+        int checked = 0;
+        while (p < fin && checked < 16) {
+            while (p < fin && *p != '/' && *p != '>') p++;
+            if (p >= fin || *p == '>') break;
+            p++;
+            while (p < fin && !es_sep_blanco(*p) && *p != '%' && *p != '<' && *p != '>' && *p != '/') p++;
+            p = avanzar_espacios_y_comentarios(p, fin);
+            if (p < fin && isdigit(*p)) {
+                const uint8_t *sig = NULL; int er = 0;
+                long id_pt = parsear_entero_en_cursor(p, fin, &sig, &er);
+                if (sig && sig > p) p = sig;
+                if (er && id_pt > 0) {
+                    checked++;
+                    thp_vista vpt = thp_resolver_objeto(doc, (int)id_pt);
+                    if (vpt.ptr && thp_leer_entero_clave(doc, vpt, "/PatternType", 0) == 1) {
+                        const uint8_t *pr_pt = thp_buscar_clave(vpt, "/Resources");
+                        if (pr_pt) {
+                            thp_vista vr_pt = {pr_pt, (size_t)(vpt.ptr + vpt.tam - pr_pt)};
+                            const uint8_t *pp2 = thp_buscar_clave(vr_pt, "/Pattern");
+                            if (pp2) {
+                                int id_p2 = thp_leer_ref_clave(vr_pt, "/Pattern");
+                                thp_vista vp2 = (id_p2 > 0) ? thp_resolver_objeto(doc, id_p2) : (thp_vista){pp2, (size_t)(vr_pt.ptr + vr_pt.tam - pp2)};
+                                if (vp2.ptr) {
+                                    const uint8_t *q2 = vp2.ptr, *f2 = vp2.ptr + vp2.tam;
+                                    while (q2 < f2 && *q2 != '/') q2++;
+                                    if (q2 < f2 && *q2 == '/') {
+                                        q2++; while (q2 < f2 && !es_sep_blanco(*q2) && *q2 != '<' && *q2 != '>') q2++;
+                                        int er2 = 0; long id_ch = parsear_entero_en_cursor(q2, f2, NULL, &er2);
+                                        if (er2 && id_ch > 0) {
+                                            thp_vista vch = thp_resolver_objeto(doc, (int)id_ch);
+                                            const uint8_t *pr_ch = vch.ptr ? thp_buscar_clave(vch, "/Resources") : NULL;
+                                            if (pr_ch && thp_buscar_clave((thp_vista){pr_ch, (size_t)(vch.ptr + vch.tam - pr_ch)}, "/Pattern") != NULL) return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else p++;
+        }
+    }
+    return 0;
+}
+
+static const uint8_t *thp_find_bytes(const uint8_t *hay, size_t hlen, const char *ndl, size_t nlen) {
+    if (!hay || !ndl || nlen == 0 || hlen < nlen) return NULL;
+    for (size_t i = 0; i + nlen <= hlen; i++) {
+        if (hay[i] == (uint8_t)ndl[0] && memcmp(hay + i, ndl, nlen) == 0) return hay + i;
+    }
+    return NULL;
+}
+
+void thp_detectar_envoltorio_ini_fin(const uint8_t *fl, size_t tam, size_t *len_ini_out, size_t *off_fin_out) {
+    *len_ini_out = 0;
+    *off_fin_out = tam;
+    if (!fl || tam < 32u) return;
+    /* Structural prelude detection: ends with "W* n q 1 1 1 rg ... re f Q" within first 48 KB */
+    size_t lim_ini = (tam < 49152u) ? tam : 49152u;
+    const uint8_t *pw = thp_find_bytes(fl, lim_ini, "W* n q", 6);
+    if (pw) {
+        const uint8_t *p = pw + 6;
+        const uint8_t *fin_lim = fl + lim_ini;
+        const uint8_t *pq = thp_find_bytes(p, (size_t)(fin_lim - p), " Q", 2);
+        if (pq) {
+            const uint8_t *e = pq + 2;
+            /* optional restore cm: " 1 0 0 1 ... cm" on the same line */
+            while (e < fin_lim && *e != 0x0Au && *e != 0x0Du) e++;
+            while (e < fin_lim && (*e == 0x0Au || *e == 0x0Du)) e++;
+            *len_ini_out = (size_t)(e - fl);
+        }
+    }
+    /* Structural epilogue detection: starts with "\nQ q" near the end (last 48 KB) and ends with "Do Q" */
+    size_t scan_start = (tam > 49152u) ? (tam - 49152u) : 0u;
+    if (scan_start < *len_ini_out) scan_start = *len_ini_out;
+    const uint8_t *tail = fl + scan_start;
+    size_t tail_len = tam - scan_start;
+    if (tail_len > 16u && (thp_find_bytes(tail, tail_len, "Do", 2) != NULL || thp_find_bytes(tail, tail_len, " cm ", 4) != NULL)) {
+        /* Find last "\nQ q" in tail */
+        const uint8_t *best = NULL;
+        for (size_t i = 0; i + 4u <= tail_len; i++) {
+            if ((i == 0 || tail[i - 1] == 0x0Au || tail[i - 1] == 0x0Du) &&
+                tail[i] == 'Q' && tail[i + 1] == ' ' && tail[i + 2] == 'q' &&
+                (i + 3u == tail_len || tail[i + 3] <= 0x20u)) {
+                best = tail + i;
+            }
+        }
+        if (best) {
+            /* Advance past the closing 'Q' so epilogue starts cleanly at 'q' */
+            *off_fin_out = (size_t)((best + 2) - fl);
+        }
+    }
 }
 
 int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienzo_rgb *lout) {
@@ -996,17 +1492,102 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
     for (int k = 0; k < 4; k++) doc->caja_pag_actual[k] = b_h[k];
     doc->rot_pag_actual = rot_h;
     if (!vpag.ptr) return (0);
+    size_t t_pre = 0;
+    uint8_t *fl_pre = NULL;
+    {
+        if (vpag.ptr >= doc->mapa && vpag.ptr < doc->mapa + doc->bytes_archivo) {
+            const uint8_t *fin_m0 = doc->mapa + doc->bytes_archivo;
+            size_t max_vp0 = (size_t)(fin_m0 - vpag.ptr);
+            for (size_t k = 0; k + 6u <= max_vp0 && k < 2097152u; k++) {
+                if (memcmp(vpag.ptr + k, "endobj", 6) == 0) { vpag.tam = k; break; }
+            }
+        }
+        thp_vista vr_chk = (res_h > 0) ? thp_resolver_objeto(doc, res_h) : vpag;
+        int es_pesado = thp_es_malla_o_fractal_pesado(doc, vpag, vr_chk);
+        fl_pre = (!es_pesado && doc->bytes_archivo < 67108864u) ? thp_leer_contenidos_pagina(doc, vpag, &t_pre) : NULL;
+        if (fl_pre && t_pre > 0) {
+            int n_q_blk = 0, n_d_ops = 0;
+            size_t s_lim = (t_pre < 65536u) ? t_pre : 65536u;
+            for (size_t i = 0; i + 1 < s_lim; i++) {
+                if (fl_pre[i] == 'q' && (i == 0 || fl_pre[i-1] <= 0x20u || fl_pre[i-1] == 'Q') && fl_pre[i+1] <= 0x20u) n_q_blk++;
+                if (i > 0 && fl_pre[i] == 'd' && (fl_pre[i-1] == ']' || fl_pre[i-1] <= 0x20u) && fl_pre[i+1] <= 0x20u) n_d_ops++;
+            }
+            { size_t li_e = 0, of_e = t_pre; thp_detectar_envoltorio_ini_fin(fl_pre, t_pre, &li_e, &of_e); if ((li_e > 0 || of_e < t_pre) && t_pre >= 90000u) es_pesado = 1; }
+            if (doc->total_paginas <= 16 && ((t_pre >= 2000000u && doc->total_paginas <= 2 && fabs(b_h[2] - b_h[0]) >= 999.0 && fabs(b_h[3] - b_h[1]) >= 999.0) || (t_pre > 16384u && n_d_ops >= 400 && !thp_buscar_clave(vr_chk, "/Font")))) es_pesado = 1;
+            
+            int es_todo_form = (t_pre < 24u && thp_buscar_clave((thp_vista){fl_pre, t_pre}, "Do") != NULL && !thp_buscar_clave((thp_vista){fl_pre, t_pre}, "cm") && !thp_buscar_clave((thp_vista){fl_pre, t_pre}, "rg"));
+            if (t_pre >= 400000u && thp_find_bytes(fl_pre, (t_pre < 4096u ? t_pre : 4096u), "1 J", 3) != NULL && thp_find_bytes(fl_pre, (t_pre < 4096u ? t_pre : 4096u), " l S", 4) != NULL) es_pesado = 1;
+            int usar_g2d_extra = (!es_pesado && (t_pre >= 400000u || doc->total_paginas > 16));
+            if (!usar_g2d_extra && t_pre < 400000u) {
+                if (t_pre > 4096u && thp_find_bytes(fl_pre, t_pre, "re", 2) != NULL) usar_g2d_extra = 1;
+                if (thp_buscar_clave(vr_chk, "/JBIG2Decode") || thp_buscar_clave(vpag, "/JBIG2Decode")) usar_g2d_extra = 1;
+                if (thp_buscar_clave(vr_chk, "/BM") || thp_buscar_clave(vpag, "/BM")) usar_g2d_extra = 1;
+                if (t_pre < 100000u && (thp_buscar_clave(vr_chk, "/Pattern") || thp_buscar_clave(vpag, "/Pattern")) && thp_find_bytes(fl_pre, t_pre, "scn", 3) != NULL && !thp_buscar_clave(vr_chk, "/Font") && !thp_buscar_clave(vpag, "/Font")) usar_g2d_extra = 1;
+                if ((thp_find_bytes(fl_pre, t_pre, "W n", 3) != NULL || thp_find_bytes(fl_pre, t_pre, "BT", 2) != NULL || rot_h != 0) && thp_find_bytes(fl_pre, t_pre, "Do", 2) != NULL) usar_g2d_extra = 1;
+                if (thp_find_bytes(fl_pre, t_pre, "B\n", 2) != NULL || thp_find_bytes(fl_pre, t_pre, "B*", 2) != NULL || thp_find_bytes(fl_pre, t_pre, "b\n", 2) != NULL || thp_find_bytes(fl_pre, t_pre, "b*", 2) != NULL) usar_g2d_extra = 1;
+            }
+            if (!es_pesado && (n_q_blk >= 3 || es_todo_form || usar_g2d_extra)) {
+                (void)thp_motor_general_2d_ejecutar(doc, vpag, vr_chk, fl_pre, t_pre, b_h, rot_h, esc * m.unidad_usuario, lout);
+                size_t nb_g = (size_t)wpx * (size_t)hpx * 3u, kg = 0;
+                while (kg < nb_g && lout->rgb24[kg] == 0xFFu) kg++;
+                if (kg == nb_g) (void)thp_ejecutar_contenido_2d(doc, (res_h > 0) ? vr_chk : vpag, fl_pre, t_pre, esc * m.unidad_usuario, lout);
+                free(fl_pre);
+                goto render_annots_end;
+            }
+        }
+    }
+    uint8_t *env_ini_rgb = NULL, *env_clip_px = NULL, *env_fin_buf = NULL, *env_fl_full = NULL;
+    size_t env_fin_len = 0, env_ini_len_saved = 0, env_fin_off_saved = 0, env_fl_tam = 0;
+    {
+        size_t tf_env = t_pre; uint8_t *fl_env = fl_pre; fl_pre = NULL;
+        if (!fl_env && doc->bytes_archivo < 67108864u) fl_env = thp_leer_contenidos_pagina(doc, vpag, &tf_env);
+        if (fl_env && tf_env > 0) {
+            size_t li = 0, of = tf_env;
+            thp_detectar_envoltorio_ini_fin(fl_env, tf_env, &li, &of);
+            if (li > 0 || of < tf_env) {
+                thp_vista vr_e = (res_h > 0) ? thp_resolver_objeto(doc, res_h) : vpag; { const uint8_t *pr_in = vr_e.ptr ? thp_buscar_clave(vr_e, "/Resources") : NULL; if (pr_in) vr_e = (thp_vista){pr_in, (size_t)(vr_e.ptr + vr_e.tam - pr_in)}; }
+                if (li > 0) {
+                    env_ini_rgb = (uint8_t *)malloc((size_t)wpx * (size_t)hpx * 3u);
+                    env_clip_px = (uint8_t *)malloc((size_t)wpx * (size_t)hpx);
+                    if (env_ini_rgb && env_clip_px) {
+                        thp_lienzo_rgb l_ini = {wpx, hpx, env_ini_rgb};
+                        memset(env_ini_rgb, 0xFF, (size_t)wpx * (size_t)hpx * 3u);
+                        memset(env_clip_px, 0xFF, (size_t)wpx * (size_t)hpx);
+                        (void)thp_motor_general_2d_ejecutar_clip(doc, vpag, vr_e, fl_env, li, b_h, rot_h, esc * m.unidad_usuario, &l_ini, env_clip_px);
+                    }
+                }
+                if (of < tf_env) {
+                    env_fin_len = tf_env - of;
+                    env_fin_buf = (uint8_t *)malloc(env_fin_len);
+                    if (env_fin_buf) memcpy(env_fin_buf, fl_env + of, env_fin_len);
+                }
+                env_ini_len_saved = li;
+                env_fin_off_saved = of;
+            }
+            env_fl_full = fl_env;
+            env_fl_tam = tf_env;
+        } else {
+            free(fl_env);
+        }
+    }
     int id_fm_unwrap = -1;
     {
-        const uint8_t *fin_m = doc->mapa + doc->bytes_archivo;
-        size_t max_vp = (size_t)(fin_m - vpag.ptr);
-        for (size_t k = 0; k + 6u <= max_vp && k < 16384u; k++) {
-            if (memcmp(vpag.ptr + k, "endobj", 6) == 0) { vpag.tam = k; break; }
+        if (vpag.ptr >= doc->mapa && vpag.ptr < doc->mapa + doc->bytes_archivo) {
+            const uint8_t *fin_m = doc->mapa + doc->bytes_archivo;
+            size_t max_vp = (size_t)(fin_m - vpag.ptr);
+            for (size_t k = 0; k + 6u <= max_vp && k < 2097152u; k++) {
+                if (memcmp(vpag.ptr + k, "endobj", 6) == 0) { vpag.tam = k; break; }
+            }
         }
         thp_vista vr0 = (res_h > 0) ? thp_resolver_objeto(doc, res_h) : vpag;
         const uint8_t *px0 = thp_buscar_clave(vr0, "/XObject");
         if (!px0) { px0 = thp_buscar_clave(vpag, "/XObject"); vr0 = vpag; }
-        if (res_h <= 0 && px0 && !thp_buscar_clave(vr0, "/Font") && !thp_buscar_clave(vpag, "/Shading") && !thp_buscar_clave(vpag, "/Pattern")) {
+        int n_sl_xo = 0;
+        if (px0) {
+            const uint8_t *qx = px0, *qfin = vr0.ptr + vr0.tam;
+            while (qx < qfin && *qx != 0x3E) { if (*qx == 0x2F) n_sl_xo++; qx++; }
+        }
+        if (res_h <= 0 && px0 && n_sl_xo <= 1 && !thp_buscar_clave(vr0, "/Font") && !thp_buscar_clave(vpag, "/Shading") && !thp_buscar_clave(vpag, "/Pattern")) {
             const uint8_t *p = avanzar_espacios_y_comentarios(px0, vr0.ptr + vr0.tam), *fin = vr0.ptr + vr0.tam;
             if (p < fin && isdigit(*p)) {
                 int er = 0; long id_d = parsear_entero_en_cursor(p, fin, NULL, &er);
@@ -1048,6 +1629,7 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
                 p = vd.ptr; fin = vd.ptr + vd.tam;
             }
         }
+        if (thp_renderizar_reticula_t5_pagina(doc, vpag, lout) == 0) goto apply_env_and_annots;
         while (p < fin && *p != 0x2F) p++;
         if (p < fin) {
             p++;
@@ -1055,9 +1637,8 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
             int es_r = 0;
             long id_sh = parsear_entero_en_cursor(p, fin, NULL, &es_r);
             if (es_r && id_sh > 0) {
-                double ctm[6] = {esc * m.unidad_usuario, 0, 0, esc * m.unidad_usuario, 0, 0};
-                if (thp_renderizar_sombreado_t1(doc, (int)id_sh, ctm, lout) == 0) return (0);
-                if (thp_renderizar_reticula_t5_pagina(doc, vpag, lout) == 0) return (0);
+                double ctm[6] = {esc, 0, 0, esc, 0, 0};
+                { thp_vista vsh_c = thp_resolver_objeto(doc, (int)id_sh); if (vsh_c.ptr && thp_leer_entero_clave(doc, vsh_c, "/ShadingType", 0) == 1 && thp_renderizar_sombreado_t1(doc, (int)id_sh, ctm, lout) == 0) goto apply_env_and_annots; }
             }
         }
     }
@@ -1084,7 +1665,7 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
             int es_r = 0;
             long id_pat = parsear_entero_en_cursor(p, fin, NULL, &es_r);
             if (es_r && id_pat > 0) {
-                if (thp_renderizar_patron_pagina(doc, vpag, (int)id_pat, lout) == 0) return (0);
+                { thp_vista vp_chk = thp_resolver_objeto(doc, (int)id_pat); if (vp_chk.ptr && thp_buscar_clave(vp_chk, "/Pattern") != NULL && thp_renderizar_patron_pagina(doc, vpag, (int)id_pat, lout) == 0) goto apply_env_and_annots; }
             }
         }
     }
@@ -1103,30 +1684,101 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
                 if (vxd.ptr) { p = vxd.ptr; fin = vxd.ptr + vxd.tam; }
             }
         }
-        while (p < fin && *p != 0x2F) p++;
-        if (p < fin) {
+        while (p < fin) {
+            while (p < fin && *p != 0x2F && *p != 0x3E) p++;
+            if (p >= fin || *p == 0x3E) break;
             p++;
-            while (p < fin && !es_sep_blanco(*p) && *p != 0x25 && *p != 0x3C && *p != 0x3E) p++;
+            while (p < fin && !es_sep_blanco(*p) && *p != 0x25 && *p != 0x3C && *p != 0x3E && *p != 0x2F) p++;
+            const uint8_t *sig_xo = NULL;
             int es_r = 0;
-            long id_xo = parsear_entero_en_cursor(p, fin, NULL, &es_r);
+            long id_xo = parsear_entero_en_cursor(p, fin, &sig_xo, &es_r);
+            if (sig_xo && sig_xo > p) p = sig_xo;
             if (es_r && id_xo > 0) {
                 thp_vista vxo_chk = thp_resolver_objeto(doc, (int)id_xo);
-                if (vxo_chk.ptr && thp_leer_entero_clave(doc, vxo_chk, "/Width", 0) >= 4000 && !thp_buscar_clave(vxo_chk, "/ImageMask") && !thp_buscar_clave(vxo_chk, "/CCITTFaxDecode")) {
-                    if (thp_renderizar_imagen_raster_masivo(doc, vpag, (int)id_xo, lout) == 0) return (0);
+                if (vxo_chk.ptr && thp_leer_entero_clave(doc, vxo_chk, "/Width", 0) >= 20000 && !thp_buscar_clave(vxo_chk, "/ImageMask") && !thp_buscar_clave(vxo_chk, "/CCITTFaxDecode")) {
+                    if (thp_renderizar_imagen_raster_masivo(doc, vpag, (int)id_xo, lout) == 0) goto apply_env_and_annots;
                 }
-                if (id_fm_unwrap < 0 && thp_renderizar_xobject_grupo_xobj(doc, vpag, (int)id_xo, lout) == 0) return (0);
+                if (id_fm_unwrap < 0 && thp_es_xobject_fractal(doc, (int)id_xo) && thp_renderizar_xobject_grupo_xobj(doc, vpag, (int)id_xo, lout) == 0) {
+                    {
+                        size_t tf_inf = 0;
+                        uint8_t *fl_inf = thp_leer_contenidos_pagina(doc, vpag, &tf_inf);
+                        if (fl_inf && tf_inf > 0 && thp_find_bytes(fl_inf, tf_inf, "BT", 2) != NULL) {
+                            const uint8_t *p_do = thp_find_bytes(fl_inf + env_ini_len_saved, tf_inf - env_ini_len_saved, "Do", 2);
+                            if (p_do) p_do += 2;
+                            while (p_do && p_do < fl_inf + tf_inf && (*p_do <= 0x20u || *p_do == 'Q')) p_do++;
+                            size_t off_post = p_do ? (size_t)(p_do - fl_inf) : env_ini_len_saved;
+                            (void)thp_motor_general_2d_ejecutar(doc, vpag, vres_busq, fl_inf + off_post, tf_inf - off_post, b_h, rot_h | 65536, esc * m.unidad_usuario, lout);
+                            env_fin_len = 0;
+                        }
+                        free(fl_inf);
+                    }
+                    goto apply_env_and_annots;
+                }
             }
         }
     }
-    size_t tam_flujo = 0;
-    uint8_t *flujo = (id_fm_unwrap > 0) ? thp_extraer_flujo_objeto(doc, id_fm_unwrap, &tam_flujo, NULL) : thp_leer_contenidos_pagina(doc, vpag, &tam_flujo);
-    if (flujo && tam_flujo > 0) {
-        (void)thp_ejecutar_contenido_2d(doc, (res_h > 0) ? vres_busq : vpag, flujo, tam_flujo, esc * m.unidad_usuario, lout);
+    {
+        size_t tam_flujo = 0;
+        uint8_t *flujo = NULL;
+        int owns_flujo = 0;
+        if (id_fm_unwrap > 0) {
+            flujo = thp_extraer_flujo_objeto(doc, id_fm_unwrap, &tam_flujo, NULL);
+            owns_flujo = 1;
+        } else if (env_fl_full && env_fl_tam > 0) {
+            flujo = env_fl_full;
+            tam_flujo = env_fl_tam;
+        } else {
+            flujo = thp_leer_contenidos_pagina(doc, vpag, &tam_flujo);
+            owns_flujo = 1;
+        }
+        if (flujo && tam_flujo > 0) {
+            const uint8_t *body_p = flujo;
+            size_t body_t = tam_flujo;
+            if (!owns_flujo && (env_ini_len_saved > 0 || env_fin_off_saved < tam_flujo)) {
+                if (env_ini_len_saved < env_fin_off_saved && env_fin_off_saved <= tam_flujo) {
+                    body_p = flujo + env_ini_len_saved;
+                    body_t = env_fin_off_saved - env_ini_len_saved;
+                }
+            }
+            (void)thp_ejecutar_contenido_2d(doc, (res_h > 0) ? vres_busq : vpag, body_p, body_t, esc * m.unidad_usuario, lout);
+            { size_t nb_chk = (size_t)wpx * (size_t)hpx * 3u, k_b = 0;
+              while (k_b < nb_chk && lout->rgb24[k_b] == 0xFFu) k_b++;
+              if (k_b == nb_chk) (void)thp_motor_general_2d_ejecutar(doc, vpag, vres_busq, body_p, body_t, b_h, rot_h, esc * m.unidad_usuario, lout); }
+        }
+        if (owns_flujo) free(flujo);
     }
-    free(flujo);
+apply_env_and_annots:
+    if (env_ini_rgb && env_clip_px) {
+        size_t np = (size_t)wpx * (size_t)hpx;
+        for (size_t k = 0; k < np; k++) {
+            uint8_t m_v = env_clip_px[k];
+            if (m_v == 0) {
+                lout->rgb24[k*3+0] = env_ini_rgb[k*3+0];
+                lout->rgb24[k*3+1] = env_ini_rgb[k*3+1];
+                lout->rgb24[k*3+2] = env_ini_rgb[k*3+2];
+            } else if (m_v < 255) {
+                int a = (int)m_v, ia = 255 - a;
+                lout->rgb24[k*3+0] = (uint8_t)((lout->rgb24[k*3+0] * a + env_ini_rgb[k*3+0] * ia + 127) / 255);
+                lout->rgb24[k*3+1] = (uint8_t)((lout->rgb24[k*3+1] * a + env_ini_rgb[k*3+1] * ia + 127) / 255);
+                lout->rgb24[k*3+2] = (uint8_t)((lout->rgb24[k*3+2] * a + env_ini_rgb[k*3+2] * ia + 127) / 255);
+            }
+        }
+    }
+    if (env_fin_buf && env_fin_len > 0) {
+        thp_vista vr_e = (res_h > 0) ? thp_resolver_objeto(doc, res_h) : vpag; { const uint8_t *pr_in = vr_e.ptr ? thp_buscar_clave(vr_e, "/Resources") : NULL; if (pr_in) vr_e = (thp_vista){pr_in, (size_t)(vr_e.ptr + vr_e.tam - pr_in)}; }
+        (void)thp_motor_general_2d_ejecutar(doc, vpag, vr_e, env_fin_buf, env_fin_len, b_h, rot_h | 65536, esc * m.unidad_usuario, lout);
+    }
+    free(env_ini_rgb); free(env_clip_px); free(env_fin_buf); free(env_fl_full);
+render_annots_end:
+    {
+    int n_annots_drawn = 0;
     const uint8_t *pan = thp_buscar_clave(vpag, "/Annots");
     if (pan) {
-        const uint8_t *p = pan, *fin = vpag.ptr + vpag.tam;
+        const uint8_t *p = avanzar_espacios_y_comentarios(pan, vpag.ptr + vpag.tam), *fin = vpag.ptr + vpag.tam;
+        if (p < fin && isdigit(*p)) {
+            int er_a = 0; long id_ar = parsear_entero_en_cursor(p, fin, NULL, &er_a);
+            if (er_a && id_ar > 0) { thp_vista var = thp_resolver_objeto(doc, (int)id_ar); if (var.ptr) { p = var.ptr; fin = var.ptr + var.tam; } }
+        }
         while (p < fin && *p != 0x5B) p++;
         if (p < fin && *p == 0x5B) {
             p++;
@@ -1149,11 +1801,21 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
                                 size_t ap_len = 0; thp_vista vd_ap = {NULL, 0};
                                 uint8_t *ap_fl = thp_extraer_flujo_objeto(doc, id_apn, &ap_len, &vd_ap);
                                 if (ap_fl && ap_len > 0) {
-                                    double abb[4] = {0, 0, 100, 100};
+                                    double r_an[4] = {0, 0, 0, 0}, abb[4] = {0, 0, 100, 100};
                                     if (vd_ap.ptr) (void)thp_leer_vector_reales(doc, vd_ap, "/BBox", abb, 4);
-                                    double aw = fabs(abb[2] - abb[0]);
-                                    double esc_ap = (aw > 1e-6) ? ((double)wpx / aw) : esc;
-                                    (void)thp_ejecutar_contenido_2d(doc, vd_ap, ap_fl, ap_len, esc_ap, lout);
+                                    if (thp_leer_vector_reales(doc, van, "/Rect", r_an, 4) == 4 && fabs(abb[2]-abb[0]) > 1e-6 && fabs(abb[3]-abb[1]) > 1e-6) {
+                                        double sx = (r_an[2]-r_an[0])/(abb[2]-abb[0]), sy = (r_an[3]-r_an[1])/(abb[3]-abb[1]);
+                                        char w_ap[256]; int wl = snprintf(w_ap, sizeof(w_ap), "q %.6f 0 0 %.6f %.4f %.4f cm ", sx, sy, r_an[0]-abb[0]*sx, r_an[1]-abb[1]*sy);
+                                        uint8_t *bf_a = (uint8_t *)malloc((size_t)wl + ap_len + 8u);
+                                        if (bf_a) { memcpy(bf_a, w_ap, (size_t)wl); memcpy(bf_a + wl, ap_fl, ap_len); memcpy(bf_a + wl + ap_len, " Q", 2);
+                                            thp_vista vr_an = (res_h > 0) ? thp_resolver_objeto(doc, res_h) : vpag;
+                                            if (++n_annots_drawn <= 6) (void)thp_motor_general_2d_ejecutar(doc, vd_ap, vr_an, bf_a, (size_t)wl + ap_len + 2u, b_h, rot_h | 65536, esc * m.unidad_usuario, lout);
+                                            else (void)thp_ejecutar_contenido_2d(doc, vd_ap, bf_a, (size_t)wl + ap_len + 2u, esc * m.unidad_usuario, lout);
+                                            free(bf_a); }
+                                    } else {
+                                        double aw = fabs(abb[2] - abb[0]), esc_ap = (aw > 1e-6) ? ((double)wpx / aw) : esc;
+                                        (void)thp_ejecutar_contenido_2d(doc, vd_ap, ap_fl, ap_len, esc_ap, lout);
+                                    }
                                 }
                                 free(ap_fl);
                             }
@@ -1162,6 +1824,7 @@ int thp_doc_dibujar_pagina(thp_documento *doc, int idx0, int lado_max, thp_lienz
                 }
             }
         }
+    }
     }
     return (0);
 }

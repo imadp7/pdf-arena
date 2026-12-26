@@ -27,41 +27,43 @@ typedef struct thp_prog_ps4 {
     char epilogo_ps[2048];
 } thp_prog_ps4;
 
-void thp_ps4_exec_tokens(const char *ini, const char *fin, double *st, int *sp_io) {
+static void thp_ps4_exec_rec(const char *ini, const char *fin, double *st, int *sp_io, int depth, int *steps) {
+    if (depth > 24 || *steps > 4096) return;
     int sp = *sp_io;
     const char *p = ini;
-    while (p < fin) {
+    while (p < fin && *steps <= 4096) {
         while (p < fin && ((unsigned char)*p <= 0x20 || *p == 0x25 || *p == 0x7B || *p == 0x7D)) {
             if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; }
             else if (*p == 0x7B) {
                 const char *b0 = ++p; int d = 1;
                 while (p < fin && d > 0) { if (*p == 0x7B) d++; else if (*p == 0x7D) d--; p++; }
-                const char *b1 = p - 1;
+                const char *b1 = (d == 0 && p > b0) ? (p - 1) : p;
                 while (p < fin && (unsigned char)*p <= 0x20) p++;
                 if (p + 6 <= fin && memcmp(p, "ifelse", 6) == 0 && (p + 6 == fin || (unsigned char)p[6] <= 0x20 || p[6] == 0x7D)) {
                     p += 6;
                 } else if (p + 2 <= fin && memcmp(p, "if", 2) == 0 && (p + 2 == fin || (unsigned char)p[2] <= 0x20 || p[2] == 0x7D)) {
-                    p += 2;
-                    if (sp >= 1) { int cond = (st[--sp] != 0.0); if (cond) thp_ps4_exec_tokens(b0, b1, st, &sp); }
+                    p += 2; (*steps)++;
+                    if (sp >= 1) { int cond = (st[--sp] != 0.0); if (cond) thp_ps4_exec_rec(b0, b1, st, &sp, depth + 1, steps); }
                 } else {
                     const char *e0 = NULL, *e1 = NULL;
                     if (p < fin && *p == 0x7B) {
                         e0 = ++p; int d2 = 1;
                         while (p < fin && d2 > 0) { if (*p == 0x7B) d2++; else if (*p == 0x7D) d2--; p++; }
-                        e1 = p - 1;
+                        e1 = (d2 == 0 && p > e0) ? (p - 1) : p;
                         while (p < fin && (unsigned char)*p <= 0x20) p++;
                         if (p + 6 <= fin && memcmp(p, "ifelse", 6) == 0) {
-                            p += 6;
+                            p += 6; (*steps)++;
                             if (sp >= 1) {
                                 int cond = (st[--sp] != 0.0);
-                                if (cond) thp_ps4_exec_tokens(b0, b1, st, &sp);
-                                else thp_ps4_exec_tokens(e0, e1, st, &sp);
+                                if (cond) thp_ps4_exec_rec(b0, b1, st, &sp, depth + 1, steps);
+                                else thp_ps4_exec_rec(e0, e1, st, &sp, depth + 1, steps);
                             }
                         }
                     }
                 }
             } else p++;
         }
+        (*steps)++;
         if (p >= fin) break;
         if (isdigit((unsigned char)*p) || ((*p == 0x2D || *p == 0x2B || *p == 0x2E) && p + 1 < fin && (isdigit((unsigned char)p[1]) || p[1] == 0x2E))) {
             char *np = NULL;
@@ -111,8 +113,25 @@ void thp_ps4_exec_tokens(const char *ini, const char *fin, double *st, int *sp_i
         else if (tl == 2 && memcmp(t0, "lt", 2) == 0 && sp >= 2) { st[sp - 2] = (st[sp - 2] < st[sp - 1]) ? 1.0 : 0.0; sp--; }
         else if (tl == 2 && memcmp(t0, "le", 2) == 0 && sp >= 2) { st[sp - 2] = (st[sp - 2] <= st[sp - 1]) ? 1.0 : 0.0; sp--; }
         else if (tl == 3 && memcmp(t0, "not", 3) == 0 && sp >= 1) { st[sp - 1] = (st[sp - 1] == 0.0) ? 1.0 : 0.0; }
+        else if (tl == 8 && memcmp(t0, "bitshift", 8) == 0 && sp >= 2) {
+            int sh = (int)st[--sp];
+            uint32_t v = (uint32_t)(int64_t)st[sp - 1];
+            if (sh >= 0) v = (sh < 32) ? (v << sh) : 0u;
+            else { int r = -sh; v = (r < 32) ? (v >> r) : 0u; }
+            st[sp - 1] = (double)(int32_t)v;
+        }
+        else if (tl == 4 && memcmp(t0, "true", 4) == 0 && sp < 60) { st[sp++] = 1.0; }
+        else if (tl == 5 && memcmp(t0, "false", 5) == 0 && sp < 60) { st[sp++] = 0.0; }
+        else if (tl == 3 && memcmp(t0, "exp", 3) == 0 && sp >= 2) { st[sp - 2] = pow(st[sp - 2], st[sp - 1]); sp--; }
+        else if (tl == 2 && memcmp(t0, "ln", 2) == 0 && sp >= 1) { st[sp - 1] = (st[sp - 1] > 0.0) ? log(st[sp - 1]) : 0.0; }
+        else if (tl == 3 && memcmp(t0, "log", 3) == 0 && sp >= 1) { st[sp - 1] = (st[sp - 1] > 0.0) ? log10(st[sp - 1]) : 0.0; }
     }
     *sp_io = sp;
+}
+
+void thp_ps4_exec_tokens(const char *ini, const char *fin, double *st, int *sp_io) {
+    int steps = 0;
+    thp_ps4_exec_rec(ini, fin, st, sp_io, 0, &steps);
 }
 
 static int thp_ps4_eval_line(const char *ini, const char *fin, int64_t x_in, int64_t y_in, uint32_t *k_out, int32_t *mod_out, int *es_xor_out) {

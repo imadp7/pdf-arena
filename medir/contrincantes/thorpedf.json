@@ -4,5 +4,6 @@
   "nota": "motor propio en C11, desde cero",
   "autor": "imadp7",
   "repo": "medir/adaptadores/thorpedf",
-  "comando": "estandar"
+  "comando": "estandar",
+  "version": "1.1.0"
 }

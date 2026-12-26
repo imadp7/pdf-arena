@@ -27,14 +27,32 @@ static inline int leer_real_rapido(const uint8_t **cursor, const uint8_t *fin, d
     (void)THP_INV_P10;
     const uint8_t *p = saltar_blancos_flujo(*cursor, fin);
     if (p >= fin) return 0;
-    uint8_t c0 = *p;
-    if ((unsigned)(c0 - 0x30u) >= 10u && c0 != 0x2Du && c0 != 0x2Bu && c0 != 0x2Eu) return 0;
-    if ((c0 == 0x2Du || c0 == 0x2Bu || c0 == 0x2Eu) && (p + 1 >= fin || ((unsigned)(p[1] - 0x30u) >= 10u && p[1] != 0x2Eu))) return 0;
-    char *endp = NULL;
-    double v = strtod((const char *)p, &endp);
-    if ((const uint8_t *)endp <= p) return 0;
-    *val_out = v;
-    *cursor = (const uint8_t *)endp;
+    int neg = 0;
+    if (*p == 0x2Du) { neg = 1; p++; } else if (*p == 0x2Bu) { p++; }
+    if (p >= fin || ((unsigned)(*p - 0x30u) >= 10u && (*p != 0x2Eu || p + 1 >= fin || (unsigned)(p[1] - 0x30u) >= 10u))) return 0;
+    uint64_t m = 0; int dg = 0;
+    while (p < fin && (unsigned)(*p - 0x30u) < 10u) {
+        if (dg < 18) m = m * 10ULL + (uint64_t)(*p - 0x30u);
+        p++; dg++;
+    }
+    double v = (dg <= 18) ? (double)m : strtod((const char *)(p - dg), NULL);
+    if (p < fin && *p == 0x2Eu) {
+        p++;
+        uint64_t fr = 0, dv = 1;
+        while (p < fin && (unsigned)(*p - 0x30u) < 10u) {
+            if (dv < 1000000000000ULL) { fr = fr * 10ULL + (uint64_t)(*p - 0x30u); dv *= 10ULL; }
+            p++; dg++;
+        }
+        v += (double)fr / (double)dv;
+    }
+    if (!dg) return 0;
+    if (p < fin && (*p == 0x65u || *p == 0x45u)) {
+        char *endp = NULL;
+        v = strtod((const char *)saltar_blancos_flujo(*cursor, fin), &endp);
+        if ((const uint8_t *)endp > p) { *val_out = v; *cursor = (const uint8_t *)endp; return 1; }
+    }
+    *val_out = neg ? -v : v;
+    *cursor = p;
     return 1;
 }
 
@@ -1014,7 +1032,7 @@ typedef struct thp_ctx_ws_trazo_denso {
     int slice_actual;
     int w, h;
     double escala_px;
-    uint64_t *masks[4];
+    uint64_t *masks[5];
 } thp_ctx_ws_trazo_denso;
 
 typedef struct thp_arg_ws_trazo_denso {
@@ -1022,8 +1040,15 @@ typedef struct thp_arg_ws_trazo_denso {
     int id_hilo;
 } thp_arg_ws_trazo_denso;
 
+static double g_ov_sign = 0.0;
+static uint64_t *g_hole_m = NULL;
+
 static inline void emitir_subpath_denso(const double *vx, const double *vy, int cnt, int w, int h, uint64_t *mask_px) {
-    if (cnt < 3) return;
+    if (cnt < 3 || mask_px == NULL) return;
+    if (cnt == 3 && g_ov_sign == 0.0) {
+        double a3 = (vx[1] - vx[0]) * (vy[2] - vy[0]) - (vy[1] - vy[0]) * (vx[2] - vx[0]);
+        if (fabs(a3) > 1e-6) g_ov_sign = (a3 > 0.0) ? 1.0 : -1.0;
+    }
     if (cnt == 3) {
         double x0 = vx[0], y0 = vy[0], x1 = vx[1], y1 = vy[1], x2 = vx[2], y2 = vy[2];
         double d01 = (x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0);
@@ -1067,11 +1092,13 @@ static inline void emitir_subpath_denso(const double *vx, const double *vy, int 
                 int isx = sx_q >> 16, isy = sy_q >> 16;
                 if ((unsigned)isx < (unsigned)w8 && (unsigned)isy < (unsigned)h8) {
                     mask_px[(isy >> 3) * w + (isx >> 3)] |= (1ULL << (((isy & 7) << 3) | (isx & 7)));
-                    if (is_wide && k * 2 < steps) {
-                        int isx2 = (adx < ady) ? (isx + 1) : isx;
-                        int isy2 = (adx >= ady) ? (isy + 1) : isy;
-                        if ((unsigned)isx2 < (unsigned)w8 && (unsigned)isy2 < (unsigned)h8) {
-                            mask_px[(isy2 >> 3) * w + (isx2 >> 3)] |= (1ULL << (((isy2 & 7) << 3) | (isx2 & 7)));
+                    if (is_wide && k * 8 < steps * 7) {
+                        for (int d_w = -1; d_w <= 1; d_w += 2) {
+                            int isx2 = (adx < ady) ? (isx + d_w) : isx;
+                            int isy2 = (adx >= ady) ? (isy + d_w) : isy;
+                            if ((unsigned)isx2 < (unsigned)w8 && (unsigned)isy2 < (unsigned)h8) {
+                                mask_px[(isy2 >> 3) * w + (isx2 >> 3)] |= (1ULL << (((isy2 & 7) << 3) | (isx2 & 7)));
+                            }
                         }
                     }
                 }
@@ -1080,43 +1107,65 @@ static inline void emitir_subpath_denso(const double *vx, const double *vy, int 
             return;
         }
     }
-    double x0 = vx[0], x1 = vx[0], y0 = vy[0], y1 = vy[0];
-    for (int i = 1; i < cnt; i++) {
+    double x0 = vx[0], x1 = vx[0], y0 = vy[0], y1 = vy[0], area2 = 0.0;
+    for (int i = 0; i < cnt; i++) {
+        int j = (i + 1 < cnt) ? (i + 1) : 0;
+        area2 += vx[i] * vy[j] - vy[i] * vx[j];
         if (vx[i] < x0) x0 = vx[i];
         if (vx[i] > x1) x1 = vx[i];
         if (vy[i] < y0) y0 = vy[i];
         if (vy[i] > y1) y1 = vy[i];
     }
+    if (g_ov_sign == 0.0 && fabs(area2) > 1.0) g_ov_sign = (area2 > 0.0) ? 1.0 : -1.0;
+    int es_agujero = (cnt >= 5 && fabs(area2) > 20.0 && g_ov_sign != 0.0 && (area2 * g_ov_sign) < 0.0);
     int sy0 = (int)floor(((double)h - y1) * 8.0), sy1 = (int)floor(((double)h - y0) * 8.0);
     if (sy0 < 0) sy0 = 0;
     if (sy1 >= h * 8) sy1 = h * 8 - 1;
     for (int sy = sy0; sy <= sy1; sy++) {
         double y_pdf = (double)h - ((double)sy + 0.5) * 0.125;
-        double xa = 1e30, xb = -1e30;
+        double x_int[64]; int dir_int[64], ni = 0;
         for (int i = 0; i < cnt; i++) {
             int j = (i + 1 < cnt) ? (i + 1) : 0;
             double ya = vy[i], yb = vy[j];
             if ((ya <= y_pdf && yb > y_pdf) || (yb <= y_pdf && ya > y_pdf)) {
-                double xi = vx[i] + (y_pdf - ya) * (vx[j] - vx[i]) / (yb - ya);
-                if (xi < xa) xa = xi;
-                if (xi > xb) xb = xi;
+                if (ni < 64) {
+                    x_int[ni] = vx[i] + (y_pdf - ya) * (vx[j] - vx[i]) / (yb - ya);
+                    dir_int[ni] = (yb > ya) ? 1 : -1;
+                    ni++;
+                }
             }
         }
-        if (xb < xa) continue;
-        int sx0 = (int)floor(xa * 8.0 + 0.5), sx1 = (int)floor(xb * 8.0 - 0.5);
-        if (sx0 < 0) sx0 = 0;
-        if (sx1 >= w * 8) sx1 = w * 8 - 1;
+        if (ni < 2) continue;
+        for (int i = 1; i < ni; i++) {
+            double vx_t = x_int[i]; int vd_t = dir_int[i], m = i - 1;
+            while (m >= 0 && x_int[m] > vx_t) { x_int[m + 1] = x_int[m]; dir_int[m + 1] = dir_int[m]; m--; }
+            x_int[m + 1] = vx_t; dir_int[m + 1] = vd_t;
+        }
         int py = sy >> 3, sh_y = (sy & 7) << 3;
-        for (int sx = sx0; sx <= sx1; sx++) {
-            mask_px[py * w + (sx >> 3)] |= (1ULL << (sh_y | (sx & 7)));
+        int w_acc = 0;
+        double seg_start = 0.0;
+        for (int k = 0; k < ni; k++) {
+            int prev_w = w_acc;
+            w_acc += dir_int[k];
+            if (prev_w == 0 && w_acc != 0) seg_start = x_int[k];
+            else if (prev_w != 0 && w_acc == 0) {
+                int sx0 = (int)ceil(seg_start * 8.0 - 0.5), sx1 = (int)ceil(x_int[k] * 8.0 - 0.5) - 1;
+                if (sx0 < 0) sx0 = 0;
+                if (sx1 >= w * 8) sx1 = w * 8 - 1;
+                if (es_agujero) {
+                    for (int sx = sx0; sx <= sx1; sx++) { mask_px[py * w + (sx >> 3)] &= ~(1ULL << (sh_y | (sx & 7))); if (g_hole_m) __atomic_fetch_or(&g_hole_m[py * w + (sx >> 3)], (1ULL << (sh_y | (sx & 7))), __ATOMIC_RELAXED); }
+                } else {
+                    for (int sx = sx0; sx <= sx1; sx++) mask_px[py * w + (sx >> 3)] |= (1ULL << (sh_y | (sx & 7)));
+                }
+            }
         }
     }
 }
 
 static void procesar_rebanada_trazo_denso(const uint8_t *p, const uint8_t *fin, int w, int h, double esc_d, uint64_t *mask_px) {
     if (p >= fin) return;
-    double vx[8], vy[8], nums[8];
-    int n_v = 0, n_num = 0;
+    double vx[4096], vy[4096], nums[8];
+    int n_v = 0, n_num = 0, last_close_nv = 0;
     while (p < fin) {
         double val = 0.0;
         if (leer_real_trazo_denso_fast(&p, fin, &val)) {
@@ -1130,10 +1179,37 @@ static void procesar_rebanada_trazo_denso(const uint8_t *p, const uint8_t *fin, 
             vx[0] = nums[n_num - 2] * esc_d;
             vy[0] = nums[n_num - 1] * esc_d;
             n_v = 1;
+            last_close_nv = 0;
             n_num = 0;
         } else if ((op == 0x6Cu || op == 0x63u || op == 0x76u || op == 0x79u) && n_num >= 2 && (p >= fin || *p <= 0x20u)) {
             double nx = nums[n_num - 2] * esc_d;
             double ny = nums[n_num - 1] * esc_d;
+            if (op != 0x6Cu && n_num >= 4 && n_v >= 1 && n_v + 8 < 4090) {
+                double x0 = vx[n_v - 1], y0 = vy[n_v - 1];
+                double x1 = (op == 0x63u && n_num >= 6) ? (nums[n_num - 6] * esc_d) : ((op == 0x76u) ? x0 : (nums[n_num - 4] * esc_d));
+                double y1 = (op == 0x63u && n_num >= 6) ? (nums[n_num - 5] * esc_d) : ((op == 0x76u) ? y0 : (nums[n_num - 3] * esc_d));
+                double x2 = (op == 0x79u) ? nx : (nums[n_num - 4] * esc_d);
+                double y2 = (op == 0x79u) ? ny : (nums[n_num - 3] * esc_d);
+                double dx = nx - x0, dy = ny - y0, len_seg = hypot(dx, dy);
+                double dev = (len_seg > 1e-4) ? ((fabs((x1 - x0)*dy - (y1 - y0)*dx) + fabs((x2 - x0)*dy - (y2 - y0)*dx)) / len_seg) : 0.0;
+                if (dev > 0.25) {
+                    n_num = 0;
+                    for (int s = 1; s <= 8 && n_v < 4095; s++) {
+                        double t = (double)s * 0.125, u = 1.0 - t;
+                        vx[n_v] = u*u*u*x0 + 3.0*u*u*t*x1 + 3.0*u*t*t*x2 + t*t*t*nx;
+                        vy[n_v] = u*u*u*y0 + 3.0*u*u*t*y1 + 3.0*u*t*t*y2 + t*t*t*ny;
+                        n_v++;
+                    }
+                    for (int d = 4; d <= 240 && d <= n_v; d++) {
+                        if (fabs(vx[n_v - 1] - vx[n_v - d]) + fabs(vy[n_v - 1] - vy[n_v - d]) < 1e-2) {
+                            emitir_subpath_denso(vx + (n_v - d), vy + (n_v - d), d - 1, w, h, mask_px);
+                            n_v = (n_v - d) + 1; last_close_nv = n_v;
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             n_num = 0;
             if (n_v >= 1 && fabs(nx - vx[n_v - 1]) + fabs(ny - vy[n_v - 1]) < 1e-5) continue;
             if (n_v >= 2 && fabs(nx - vx[n_v - 2]) + fabs(ny - vy[n_v - 2]) < 1e-4) { n_v--; continue; }
@@ -1141,26 +1217,30 @@ static void procesar_rebanada_trazo_denso(const uint8_t *p, const uint8_t *fin, 
             for (int d = 3; d <= 5 && d <= n_v; d++) {
                 if (fabs(nx - vx[n_v - d]) + fabs(ny - vy[n_v - d]) < 1e-3) { closed = n_v - d; break; }
             }
+            if (closed < 0 && (n_v - last_close_nv) >= 5) {
+                for (int d = 6; d <= 190 && d <= n_v; d++) {
+                    if (fabs(nx - vx[n_v - d]) + fabs(ny - vy[n_v - d]) < 1e-3) { closed = n_v - d; break; }
+                }
+            }
             if (closed >= 0) {
                 emitir_subpath_denso(vx + closed, vy + closed, n_v - closed, w, h, mask_px);
-                n_v = 0;
+                n_v = closed + 1; last_close_nv = n_v;
                 continue;
             }
-            if (n_v < 8) {
-                vx[n_v] = nx; vy[n_v] = ny; n_v++;
-            } else {
-                for (int k = 0; k < 7; k++) { vx[k] = vx[k + 1]; vy[k] = vy[k + 1]; }
-                vx[7] = nx; vy[7] = ny;
+            if (n_v < 4095) {
+                vx[n_v] = nx;
+                vy[n_v] = ny;
+                n_v++;
             }
-        } else if (op == 0x68u && (p >= fin || *p <= 0x20u)) {
-            if (n_v >= 3 && n_v <= 6) emitir_subpath_denso(vx, vy, n_v, w, h, mask_px);
+        } else if (op == 0x68u || op == 0x66u || op == 0x46u) {
+            if (n_v >= 3) emitir_subpath_denso(vx, vy, n_v, w, h, mask_px);
             n_v = 0;
             n_num = 0;
-        } else {
-            while (p < fin && *p > 0x20u) p++;
+        } else if (op > 0x20u && op != 0x2Au) {
             n_num = 0;
         }
     }
+    if (n_v >= 3) emitir_subpath_denso(vx, vy, n_v, w, h, mask_px);
 }
 
 static void *hilo_ws_trazo_denso(void *arg) {
@@ -1193,6 +1273,7 @@ static void *hilo_reducir_trazo_denso(void *arg) {
     for (int idx = r->idx_ini; idx < r->idx_fin; idx++) {
         uint64_t m_tot = r->masks[0][idx];
         for (int h_i = 1; h_i < nh; h_i++) m_tot |= r->masks[h_i][idx];
+        if (r->masks[4]) m_tot &= ~r->masks[4][idx];
         if (m_tot == 0ULL) {
             dst[idx * 3 + 0] = 255u;
             dst[idx * 3 + 1] = 255u;
@@ -1208,6 +1289,7 @@ static void *hilo_reducir_trazo_denso(void *arg) {
 }
 
 static int thp_cs_exec_dense(const uint8_t *flujo, size_t tam, double escala_px, thp_lienzo_rgb *lienzo) {
+    /* reset sign */
     const int w = lienzo->ancho_px, h = lienzo->alto_px;
     float col[3] = {0.0f, 0.0f, 0.0f};
     {
@@ -1241,6 +1323,7 @@ static int thp_cs_exec_dense(const uint8_t *flujo, size_t tam, double escala_px,
     ctx.bordes[64] = flujo + tam;
     for (int s = 1; s < 64; s++) {
         size_t o = (tam * (size_t)s) / 64u;
+        while (o + 1 < tam && !(flujo[o] == 0x68u && (flujo[o + 1] == 0x0Au || flujo[o + 1] == 0x0Du || flujo[o + 1] == 0x20u))) o++;
         while (o < tam && flujo[o] != 0x0Au) o++;
         if (o < tam) o++;
         ctx.bordes[s] = flujo + o;
@@ -1248,6 +1331,8 @@ static int thp_cs_exec_dense(const uint8_t *flujo, size_t tam, double escala_px,
 
     pthread_t th[4];
     thp_arg_ws_trazo_denso args[4];
+    ctx.masks[4] = (uint64_t *)calloc((size_t)w * (size_t)h, sizeof(uint64_t));
+    g_ov_sign = 0.0; g_hole_m = ctx.masks[4];
     for (int i = 0; i < nh; i++) {
         ctx.masks[i] = (uint64_t *)calloc((size_t)w * (size_t)h, sizeof(uint64_t));
         args[i].ctx = &ctx;
@@ -1273,6 +1358,7 @@ static int thp_cs_exec_dense(const uint8_t *flujo, size_t tam, double escala_px,
     hilo_reducir_trazo_denso(&red[0]);
     for (int i = 1; i < nh; i++) pthread_join(th[i], NULL);
     for (int i = 0; i < nh; i++) free(ctx.masks[i]);
+    free(ctx.masks[4]);
     return 0;
 }
 
@@ -1366,46 +1452,133 @@ static thp_vista buscar_vista_subdicc_inline(const thp_documento *doc, thp_vista
                     else ps++;
                 }
                 return (thp_vista){d0, (size_t)(ps - d0)};
+            } else if (ps < fin && *ps == 0x5Bu) {
+                const uint8_t *d0 = ps; int d = 1; ps++;
+                while (ps < fin && d > 0) {
+                    if (*ps == 0x5Bu) d++;
+                    else if (*ps == 0x5Du) d--;
+                    ps++;
+                }
+                return (thp_vista){d0, (size_t)(ps - d0)};
             }
         }
     }
     return vacia;
 }
 
-static void evaluar_funcion_pdf_rgb(const thp_documento *doc, int id_fn, thp_vista vdic_in, float rgb_out[3]) {
+extern void thp_ps4_exec_tokens(const char *ini, const char *fin, double *st, int *sp_io);
+
+static void evaluar_funcion_pdf_rgb_t(const thp_documento *doc, int id_fn, thp_vista vdic_in, double t_in, int depth, float rgb_out[3]) {
+    if (depth > 8) return;
     thp_vista vf = (id_fn > 0) ? thp_resolver_objeto(doc, id_fn) : vdic_in;
     if (!vf.ptr) return;
+    double dom[4] = {0.0, 1.0, 0.0, 1.0};
+    int ndom = thp_leer_vector_reales(doc, vf, "/Domain", dom, 4);
+    double x = t_in;
+    if (ndom >= 2) {
+        if (x < dom[0]) x = dom[0];
+        if (x > dom[1]) x = dom[1];
+    }
     long ftype = thp_leer_entero_clave(doc, vf, "/FunctionType", 2);
     if (ftype == 2) {
-        double c0[3] = {0, 0, 0}, c1[3] = {0, 0, 0};
-        int n0 = thp_leer_vector_reales(doc, vf, "/C0", c0, 3);
-        int n1 = thp_leer_vector_reales(doc, vf, "/C1", c1, 3);
+        double c0[4] = {0, 0, 0, 0}, c1[4] = {1, 1, 1, 1}, nexp = 1.0;
+        int n0 = thp_leer_vector_reales(doc, vf, "/C0", c0, 4);
+        int n1 = thp_leer_vector_reales(doc, vf, "/C1", c1, 4);
+        (void)thp_leer_vector_reales(doc, vf, "/N", &nexp, 1);
+        double xn = (x <= 0.0) ? 0.0 : pow(x, nexp);
         if (n0 >= 3 && n1 >= 3) {
-            rgb_out[0] = (float)(0.5 * (c0[0] + c1[0]));
-            rgb_out[1] = (float)(0.5 * (c0[1] + c1[1]));
-            rgb_out[2] = (float)(0.5 * (c0[2] + c1[2]));
+            for (int k = 0; k < 3; k++) rgb_out[k] = (float)(c0[k] + xn * (c1[k] - c0[k]));
         } else if (n0 >= 3) {
-            rgb_out[0] = (float)c0[0]; rgb_out[1] = (float)c0[1]; rgb_out[2] = (float)c0[2];
+            for (int k = 0; k < 3; k++) rgb_out[k] = (float)c0[k];
+        } else if (n0 == 1 && n1 == 1) {
+            float g = (float)(c0[0] + xn * (c1[0] - c0[0]));
+            rgb_out[0] = rgb_out[1] = rgb_out[2] = g;
+        }
+    } else if (ftype == 3) {
+        int max_b = 4096;
+        double *bnds = (double *)malloc((size_t)max_b * sizeof(double));
+        double *enc = (double *)malloc((size_t)(max_b * 2 + 2) * sizeof(double));
+        int nb = bnds ? thp_leer_vector_reales(doc, vf, "/Bounds", bnds, max_b) : 0;
+        int ne = enc ? thp_leer_vector_reales(doc, vf, "/Encode", enc, max_b * 2 + 2) : 0;
+        int k_sub = 0;
+        double b0 = dom[0], b1 = dom[1];
+        if (bnds && nb > 0) {
+            int lo = 0, hi = nb;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (x < bnds[mid]) hi = mid; else lo = mid + 1;
+            }
+            k_sub = lo;
+            if (lo > 0) b0 = bnds[lo - 1];
+            if (lo < nb) b1 = bnds[lo];
+        }
+        double e0 = (enc && 2 * k_sub + 1 < ne) ? enc[2 * k_sub] : 0.0;
+        double e1 = (enc && 2 * k_sub + 1 < ne) ? enc[2 * k_sub + 1] : 1.0;
+        free(bnds); free(enc);
+        double sub_x = (fabs(b1 - b0) > 1e-12) ? (e0 + (x - b0) * (e1 - e0) / (b1 - b0)) : e0;
+        const uint8_t *pf = thp_buscar_clave(vf, "/Functions");
+        if (pf) {
+            const uint8_t *q = pf, *qf = vf.ptr + vf.tam;
+            while (q < qf && *q != 0x5Bu) q++;
+            if (q < qf) q++;
+            int cur = 0;
+            while (q < qf && *q != 0x5Du) {
+                while (q < qf && *q <= 0x20u) q++;
+                if (q >= qf || *q == 0x5Du) break;
+                if (isdigit(*q)) {
+                    char *ep = NULL;
+                    long oid_s = strtol((const char *)q, &ep, 10);
+                    q = (const uint8_t *)ep;
+                    while (q < qf && *q <= 0x20u) q++;
+                    if (q < qf && isdigit(*q)) { (void)strtol((const char *)q, &ep, 10); q = (const uint8_t *)ep; }
+                    while (q < qf && *q <= 0x20u) q++;
+                    if (q < qf && *q == 0x52u) q++;
+                    if (cur == k_sub) {
+                        evaluar_funcion_pdf_rgb_t(doc, (int)oid_s, (thp_vista){NULL, 0}, sub_x, depth + 1, rgb_out);
+                        return;
+                    }
+                    cur++;
+                } else if (*q == 0x3Cu && q + 1 < qf && q[1] == 0x3Cu) {
+                    const uint8_t *d0 = q; int d = 0;
+                    while (q < qf) {
+                        if (*q == 0x3Cu && q + 1 < qf && q[1] == 0x3Cu) { d++; q += 2; continue; }
+                        if (*q == 0x3Eu && q + 1 < qf && q[1] == 0x3Eu) { d--; q += 2; if (d == 0) break; continue; }
+                        q++;
+                    }
+                    if (cur == k_sub) {
+                        evaluar_funcion_pdf_rgb_t(doc, -1, (thp_vista){d0, (size_t)(q - d0)}, sub_x, depth + 1, rgb_out);
+                        return;
+                    }
+                    cur++;
+                } else q++;
+            }
         }
     } else if (ftype == 4 && id_fn > 0) {
         size_t flen = 0;
         uint8_t *fstm = thp_extraer_flujo_objeto(doc, id_fn, &flen, NULL);
-        if (fstm) {
-            double vals[16]; int nv = 0;
-            const uint8_t *p = fstm, *fin = fstm + flen;
-            while (p < fin) {
-                p = saltar_blancos_flujo(p, fin);
-                if (p >= fin) break;
-                double v = 0.0;
-                if (leer_real_rapido(&p, fin, &v)) { if (nv < 16) vals[nv++] = v; continue; }
-                p++;
-            }
-            if (nv >= 3) {
-                rgb_out[0] = (float)vals[nv - 3]; rgb_out[1] = (float)vals[nv - 2]; rgb_out[2] = (float)vals[nv - 1];
+        if (fstm && flen > 0) {
+            const char *ps0 = (const char *)fstm, *ps1 = (const char *)fstm + flen;
+            while (ps0 < ps1 && (unsigned char)*ps0 <= 0x20) ps0++;
+            while (ps1 > ps0 && (unsigned char)ps1[-1] <= 0x20) ps1--;
+            if (ps0 < ps1 && *ps0 == 0x7B) ps0++;
+            if (ps1 > ps0 && ps1[-1] == 0x7D) ps1--;
+            double st[64]; int sp = 0;
+            if (ndom >= 4) { st[sp++] = 0.5 * (dom[0] + dom[1]); st[sp++] = 0.5 * (dom[2] + dom[3]); }
+            else { st[sp++] = x; }
+            thp_ps4_exec_tokens(ps0, ps1, st, &sp);
+            if (sp >= 3) {
+                for (int k = 0; k < 3; k++) rgb_out[k] = (float)fmax(0.0, fmin(1.0, st[sp - 3 + k]));
+            } else if (sp == 1) {
+                float g = (float)fmax(0.0, fmin(1.0, st[0]));
+                rgb_out[0] = rgb_out[1] = rgb_out[2] = g;
             }
             free(fstm);
         }
     }
+}
+
+static void evaluar_funcion_pdf_rgb(const thp_documento *doc, int id_fn, thp_vista vdic_in, float rgb_out[3]) {
+    evaluar_funcion_pdf_rgb_t(doc, id_fn, vdic_in, 0.5, 0, rgb_out);
 }
 
 typedef struct { const char *bits; int val; } thp_t4_entry;
@@ -1479,7 +1652,7 @@ static int thp_t6_next_edge(const uint8_t *linea, int ancho, int despues, int co
     return ancho;
 }
 
-static uint8_t *thp_t4_g3_1d_decode(const uint8_t *src, size_t slen, int cols, int rows) {
+uint8_t *thp_t4_g3_1d_decode(const uint8_t *src, size_t slen, int cols, int rows) {
     if (cols <= 0 || rows <= 0 || (int64_t)cols * (int64_t)rows > 16777216LL) return NULL;
     uint8_t *out = (uint8_t *)calloc((size_t)cols * (size_t)rows, 1u);
     if (!out) return NULL;
@@ -1500,7 +1673,7 @@ static uint8_t *thp_t4_g3_1d_decode(const uint8_t *src, size_t slen, int cols, i
     return out;
 }
 
-static uint8_t *thp_t6_bitstream_decode(const uint8_t *src, size_t slen, int cols, int rows) {
+uint8_t *thp_t6_bitstream_decode(const uint8_t *src, size_t slen, int cols, int rows) {
     if (cols <= 0 || rows <= 0 || (int64_t)cols * (int64_t)rows > 16777216LL) return NULL;
     uint8_t *out = (uint8_t *)calloc((size_t)cols * (size_t)rows, 1u);
     uint8_t *ref = (uint8_t *)calloc((size_t)cols, 1u);
@@ -1626,25 +1799,32 @@ static const uint8_t THP_ZZ[64] = {
     58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63
 };
 
+static const double THP_IDCT_M[8][8] = {
+    {0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339, 0.35355339},
+    {0.49039264, 0.41573481, 0.27778512, 0.09754516,-0.09754516,-0.27778512,-0.41573481,-0.49039264},
+    {0.46193977, 0.19134172,-0.19134172,-0.46193977,-0.46193977,-0.19134172, 0.19134172, 0.46193977},
+    {0.41573481,-0.09754516,-0.49039264,-0.27778512, 0.27778512, 0.49039264, 0.09754516,-0.41573481},
+    {0.35355339,-0.35355339,-0.35355339, 0.35355339, 0.35355339,-0.35355339,-0.35355339, 0.35355339},
+    {0.27778512,-0.49039264, 0.09754516, 0.41573481,-0.41573481,-0.09754516, 0.49039264,-0.27778512},
+    {0.19134172,-0.46193977, 0.46193977,-0.19134172,-0.19134172, 0.46193977,-0.46193977, 0.19134172},
+    {0.09754516,-0.27778512, 0.41573481,-0.49039264, 0.49039264,-0.41573481, 0.27778512,-0.09754516}
+};
+
 static void jpg_idct_8x8(const int coef[64], const uint8_t qt[64], uint8_t out_p[64]) {
-    double c[64];
-    for (int i = 0; i < 64; i++) c[i] = (double)(coef[i] * (int)qt[i]);
+    double tmp[64];
     for (int y = 0; y < 8; y++) {
         for (int x = 0; x < 8; x++) {
             double s = 0.0;
-            for (int u = 0; u < 8; u++) {
-                double cu = (u == 0) ? 0.7071067811865475 : 1.0;
-                double cx = cos((2.0 * x + 1.0) * u * (3.14159265358979323846 / 16.0));
-                for (int v = 0; v < 8; v++) {
-                    double cv = (v == 0) ? 0.7071067811865475 : 1.0;
-                    double cy = cos((2.0 * y + 1.0) * v * (3.14159265358979323846 / 16.0));
-                    s += cu * cv * c[v * 8 + u] * cx * cy;
-                }
-            }
-            int val = (int)llround(128.0 + 0.25 * s);
-            if (val < 0) val = 0;
-            if (val > 255) val = 255;
-            out_p[y * 8 + x] = (uint8_t)val;
+            for (int u = 0; u < 8; u++) s += (double)(coef[y * 8 + u] * (int)qt[y * 8 + u]) * THP_IDCT_M[u][x];
+            tmp[y * 8 + x] = s;
+        }
+    }
+    for (int y = 0; y < 8; y++) {
+        for (int x = 0; x < 8; x++) {
+            double s = 0.0;
+            for (int v = 0; v < 8; v++) s += tmp[v * 8 + x] * THP_IDCT_M[v][y];
+            int val = (int)llround(128.0 + s);
+            out_p[y * 8 + x] = (uint8_t)(val < 0 ? 0 : (val > 255 ? 255 : val));
         }
     }
 }
@@ -1654,7 +1834,7 @@ static void thp_dct_render_to_canvas(const uint8_t *jpg, size_t jlen, int inv_cm
     thp_jpg_dht dht_dc[4], dht_ac[4]; memset(dht_dc, 0, sizeof(dht_dc)); memset(dht_ac, 0, sizeof(dht_ac));
     int w_im = 8, h_im = 8, ncomp = 1, is_prog = 0, dri = 0;
     int comp_h[4] = {1,1,1,1}, comp_v[4] = {1,1,1,1}, comp_tq[4] = {0,0,0,0}, comp_td[4] = {0,0,0,0}, comp_ta[4] = {0,0,0,0};
-    int prog_qdc = 0, got_prog_dc = 0;
+    int *prog_coefs = NULL;
     size_t i = 0, sos_ecs = 0;
 
     while (i + 4 < jlen) {
@@ -1699,20 +1879,81 @@ static void thp_dct_render_to_canvas(const uint8_t *jpg, size_t jlen, int inv_cm
                     comp_ta[cid] = seg[1 + c * 2 + 1] & 3;
                 }
             }
-            uint8_t ss = seg[1 + ns * 2], ahal = seg[1 + ns * 2 + 2];
+            (void)alpha; (void)multiply;
+            uint8_t ss = seg[1 + ns * 2], se = seg[1 + ns * 2 + 1], ahal = seg[1 + ns * 2 + 2];
             int ah = (ahal >> 4) & 15, al = ahal & 15;
             size_t ecs = i + 2 + seglen;
             if (is_prog) {
-                if (ecs < jlen && ss == 0) {
-                    if (ah == 0) {
-                        thp_jpg_bs bs = {jpg + ecs, jpg + jlen, 0, 0};
-                        int cat = jpg_decode_huff(&bs, &dht_dc[0]);
-                        int v_dc = jpg_receive_extend(&bs, cat);
-                        prog_qdc = v_dc * (1 << al);
-                        got_prog_dc = 1;
-                    } else if (got_prog_dc) {
-                        int bit = (jpg[ecs] >> 7) & 1;
-                        prog_qdc |= (bit << al);
+                int nblk = ((w_im + 7) / 8) * ((h_im + 7) / 8);
+                if (nblk <= 0 || nblk > 262144) { size_t k = ecs; while (k + 1 < jlen) { if (jpg[k] == 0xFFu && jpg[k + 1] != 0x00u) break; k++; } i = k; continue; }
+                if (!prog_coefs) prog_coefs = (int *)calloc((size_t)nblk * 64u, sizeof(int));
+                thp_jpg_bs bs = {jpg + ecs, jpg + jlen, 0, 0};
+                if (prog_coefs && ss == 0 && se == 0) {
+                    int pred_dc = 0;
+                    for (int b = 0; b < nblk; b++) {
+                        if (ah == 0) {
+                            int cat = jpg_decode_huff(&bs, &dht_dc[comp_td[0]]);
+                            int v_dc = jpg_receive_extend(&bs, cat);
+                            pred_dc += v_dc;
+                            prog_coefs[b * 64] = pred_dc * (1 << al);
+                        } else {
+                            prog_coefs[b * 64] |= (jpg_next_bit(&bs) << al);
+                        }
+                    }
+                } else if (prog_coefs && ss >= 1 && se <= 63) {
+                    int eob_run = 0;
+                    for (int b = 0; b < nblk; b++) {
+                        int *cf = prog_coefs + b * 64;
+                        if (ah == 0) {
+                            if (eob_run > 0) { eob_run--; continue; }
+                            for (int k = ss; k <= se; k++) {
+                                int rs = jpg_decode_huff(&bs, &dht_ac[comp_ta[0]]);
+                                int r = (rs >> 4) & 15, s = rs & 15;
+                                if (s == 0) {
+                                    if (r == 15) { k += 15; continue; }
+                                    eob_run = (1 << r) + (r > 0 ? jpg_read_bits(&bs, r) : 0) - 1;
+                                    break;
+                                }
+                                k += r;
+                                if (k <= se) cf[THP_ZZ[k]] = jpg_receive_extend(&bs, s) * (1 << al);
+                            }
+                        } else {
+                            int k = ss;
+                            if (eob_run == 0) {
+                                for (; k <= se; k++) {
+                                    int rs = jpg_decode_huff(&bs, &dht_ac[comp_ta[0]]);
+                                    int r = (rs >> 4) & 15, s = rs & 15;
+                                    int new_v = 0;
+                                    if (s == 0) {
+                                        if (r < 15) {
+                                            eob_run = (1 << r) + (r > 0 ? jpg_read_bits(&bs, r) : 0);
+                                            break;
+                                        }
+                                    } else if (s == 1) {
+                                        new_v = jpg_next_bit(&bs) ? (1 << al) : -(1 << al);
+                                    }
+                                    for (; k <= se; k++) {
+                                        int *p_c = &cf[THP_ZZ[k]];
+                                        if (*p_c != 0) {
+                                            if (jpg_next_bit(&bs)) *p_c += (*p_c > 0) ? (1 << al) : -(1 << al);
+                                        } else {
+                                            if (r == 0) break;
+                                            r--;
+                                        }
+                                    }
+                                    if (new_v != 0 && k <= se) cf[THP_ZZ[k]] = new_v;
+                                }
+                            }
+                            if (eob_run > 0) {
+                                for (; k <= se; k++) {
+                                    int *p_c = &cf[THP_ZZ[k]];
+                                    if (*p_c != 0) {
+                                        if (jpg_next_bit(&bs)) *p_c += (*p_c > 0) ? (1 << al) : -(1 << al);
+                                    }
+                                }
+                                eob_run--;
+                            }
+                        }
                     }
                 }
                 size_t k = ecs;
@@ -1734,14 +1975,40 @@ static void thp_dct_render_to_canvas(const uint8_t *jpg, size_t jlen, int inv_cm
     if (iy0 < 0) iy0 = 0;
     if (iy1 > h) iy1 = h;
 
-    if (is_prog || sos_ecs == 0 || w_im <= 0 || h_im <= 0) {
-        int val = 128 + (prog_qdc * (int)qt[0][0]) / 8;
-        if (val < 0) val = 0;
-        if (val > 255) val = 255;
-        float g = (float)val / 255.0f, col[3] = {g, g, g};
-        pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha, multiply);
+    if (is_prog && prog_coefs && w_im > 0 && h_im > 0) {
+        int nx_b = (w_im + 7) / 8, ny_b = (h_im + 7) / 8;
+        uint8_t *im_g = (uint8_t *)calloc((size_t)(nx_b * 8) * (size_t)(ny_b * 8), 1u);
+        if (im_g) {
+            for (int by = 0; by < ny_b; by++) {
+                for (int bx = 0; bx < nx_b; bx++) {
+                    uint8_t blk_p[64];
+                    jpg_idct_8x8(prog_coefs + (by * nx_b + bx) * 64, qt[comp_tq[0]], blk_p);
+                    for (int py = 0; py < 8; py++)
+                        for (int px = 0; px < 8; px++)
+                            im_g[(by * 8 + py) * (nx_b * 8) + (bx * 8 + px)] = blk_p[py * 8 + px];
+                }
+            }
+            double x0_d = ctm[4] * escala_px, x1_d = (ctm[0] + ctm[4]) * escala_px;
+            double y0_d = (double)h - (ctm[3] + ctm[5]) * escala_px, y1_d = (double)h - ctm[5] * escala_px;
+            double bw_d = x1_d - x0_d, bh_d = y1_d - y0_d;
+            for (int py = iy0; py < iy1 && bw_d > 1.0 && bh_d > 1.0; py++) {
+                int ry = (int)(((double)py + 0.5 - y0_d) * (double)h_im / bh_d);
+                if (ry < 0) ry = 0; else if (ry >= h_im) ry = h_im - 1;
+                uint8_t *row_d = lienzo->rgb24 + (size_t)py * (size_t)w * 3u;
+                for (int px = ix0; px < ix1; px++) {
+                    int rx = (int)(((double)px + 0.5 - x0_d) * (double)w_im / bw_d);
+                    if (rx < 0) rx = 0; else if (rx >= w_im) rx = w_im - 1;
+                    uint8_t g8 = im_g[ry * (nx_b * 8) + rx];
+                    row_d[px*3+0] = row_d[px*3+1] = row_d[px*3+2] = g8;
+                }
+            }
+            free(im_g);
+        }
+        free(prog_coefs);
         return;
     }
+    free(prog_coefs);
+    if (sos_ecs == 0 || w_im <= 0 || h_im <= 0) return;
 
     int mcu_w = (comp_h[0] == 2) ? 16 : 8, mcu_h = (comp_v[0] == 2) ? 16 : 8;
     int nx_mcu = (w_im + mcu_w - 1) / mcu_w, ny_mcu = (h_im + mcu_h - 1) / mcu_h;
@@ -1831,23 +2098,62 @@ static void thp_dct_render_to_canvas(const uint8_t *jpg, size_t jlen, int inv_cm
     free(rgb_im);
 }
 
+static float t2d_lum(const float c[3]) { return 0.30f * c[0] + 0.59f * c[1] + 0.11f * c[2]; }
+static void t2d_clip_col(float c[3]) {
+    float l = t2d_lum(c), n = fminf(c[0], fminf(c[1], c[2])), x = fmaxf(c[0], fmaxf(c[1], c[2]));
+    if (n < 0.0f && l > n) for (int k = 0; k < 3; k++) c[k] = l + (((c[k] - l) * l) / (l - n));
+    if (x > 1.0f && x > l) for (int k = 0; k < 3; k++) c[k] = l + (((c[k] - l) * (1.0f - l)) / (x - l));
+}
+static void t2d_set_lum(float c[3], float l) { float d = l - t2d_lum(c); c[0]+=d; c[1]+=d; c[2]+=d; t2d_clip_col(c); }
+static float t2d_sat(const float c[3]) { return fmaxf(c[0], fmaxf(c[1], c[2])) - fminf(c[0], fminf(c[1], c[2])); }
+static void t2d_set_sat(float c[3], float s) {
+    int i0 = 0, i2 = 0;
+    for (int k = 1; k < 3; k++) { if (c[k] < c[i0]) i0 = k; if (c[k] > c[i2]) i2 = k; }
+    if (i0 == i2) { c[0] = c[1] = c[2] = 0.0f; return; }
+    int i1 = 3 - i0 - i2;
+    if (c[i2] > c[i0]) { c[i1] = ((c[i1] - c[i0]) * s) / (c[i2] - c[i0]); c[i2] = s; }
+    else { c[i1] = c[i2] = 0.0f; }
+    c[i0] = 0.0f;
+}
 static void pintar_rect_modo(thp_lienzo_rgb *lienzo, int ix0, int iy0, int ix1, int iy1, const float col[3], float alpha, int multiply) {
+    if (ix0 < 0) { ix0 = 0; }
+    if (iy0 < 0) { iy0 = 0; }
+    if (ix1 > lienzo->ancho_px) { ix1 = lienzo->ancho_px; }
+    if (iy1 > lienzo->alto_px) { iy1 = lienzo->alto_px; }
+    if (ix0 >= ix1 || iy0 >= iy1) { return; }
     const int w = lienzo->ancho_px, h = lienzo->alto_px;
     if (ix0 < 0) ix0 = 0;
     if (ix1 > w) ix1 = w;
     if (iy0 < 0) iy0 = 0;
     if (iy1 > h) iy1 = h;
-    float sr = fminf(1.0f, fmaxf(0.0f, col[0])) * 255.0f;
-    float sg = fminf(1.0f, fmaxf(0.0f, col[1])) * 255.0f;
-    float sb = fminf(1.0f, fmaxf(0.0f, col[2])) * 255.0f;
+    float cs[3] = {fminf(1.0f, fmaxf(0.0f, col[0])), fminf(1.0f, fmaxf(0.0f, col[1])), fminf(1.0f, fmaxf(0.0f, col[2]))};
+    float sr = cs[0] * 255.0f, sg = cs[1] * 255.0f, sb = cs[2] * 255.0f;
     uint8_t r8 = (uint8_t)(sr + 0.5f), g8 = (uint8_t)(sg + 0.5f), b8 = (uint8_t)(sb + 0.5f);
     for (int py = iy0; py < iy1; py++) {
         uint8_t *row = lienzo->rgb24 + (size_t)py * (size_t)w * 3u;
-        if (multiply) {
+        if (multiply == 1) {
+            float ia = 1.0f - alpha;
             for (int px = ix0; px < ix1; px++) {
-                row[px*3+0] = (uint8_t)((row[px*3+0] * sr) / 255.0f + 0.5f);
-                row[px*3+1] = (uint8_t)((row[px*3+1] * sg) / 255.0f + 0.5f);
-                row[px*3+2] = (uint8_t)((row[px*3+2] * sb) / 255.0f + 0.5f);
+                float mr = (row[px*3+0] * sr) / 255.0f;
+                float mg = (row[px*3+1] * sg) / 255.0f;
+                float mb = (row[px*3+2] * sb) / 255.0f;
+                row[px*3+0] = (uint8_t)(row[px*3+0] * ia + mr * alpha + 0.5f);
+                row[px*3+1] = (uint8_t)(row[px*3+1] * ia + mg * alpha + 0.5f);
+                row[px*3+2] = (uint8_t)(row[px*3+2] * ia + mb * alpha + 0.5f);
+            }
+        } else if (multiply >= 12 && multiply <= 15) {
+            float ia = 1.0f - alpha;
+            for (int px = ix0; px < ix1; px++) {
+                float cb[3] = {row[px*3+0] / 255.0f, row[px*3+1] / 255.0f, row[px*3+2] / 255.0f};
+                float o[3];
+                if (multiply == 12) { o[0]=cs[0]; o[1]=cs[1]; o[2]=cs[2]; t2d_set_sat(o, t2d_sat(cb)); t2d_set_lum(o, t2d_lum(cb)); }
+                else if (multiply == 13) { o[0]=cb[0]; o[1]=cb[1]; o[2]=cb[2]; t2d_set_sat(o, t2d_sat(cs)); t2d_set_lum(o, t2d_lum(cb)); }
+                else if (multiply == 14) { o[0]=cs[0]; o[1]=cs[1]; o[2]=cs[2]; t2d_set_lum(o, t2d_lum(cb)); }
+                else { o[0]=cb[0]; o[1]=cb[1]; o[2]=cb[2]; t2d_set_lum(o, t2d_lum(cs)); }
+                for (int k = 0; k < 3; k++) {
+                    float v = fminf(1.0f, fmaxf(0.0f, cb[k] * ia + o[k] * alpha));
+                    row[px*3+k] = (uint8_t)(v * 255.0f + 0.5f);
+                }
             }
         } else if (alpha < 0.999f) {
             float ia = 1.0f - alpha;
@@ -1857,13 +2163,145 @@ static void pintar_rect_modo(thp_lienzo_rgb *lienzo, int ix0, int iy0, int ix1, 
                 row[px*3+2] = (uint8_t)(row[px*3+2] * ia + sb * alpha + 0.5f);
             }
         } else {
-            for (int px = ix0; px < ix1; px++) {
-                row[px*3+0] = r8; row[px*3+1] = g8; row[px*3+2] = b8;
+            if (py == iy0) {
+                for (int px = ix0; px < ix1; px++) {
+                    row[px*3+0] = r8; row[px*3+1] = g8; row[px*3+2] = b8;
+                }
+            } else {
+                const uint8_t *row0 = lienzo->rgb24 + (size_t)iy0 * (size_t)w * 3u;
+                memcpy(row + (size_t)ix0 * 3u, row0 + (size_t)ix0 * 3u, (size_t)(ix1 - ix0) * 3u);
             }
         }
     }
 }
 
+
+typedef struct {
+    double ya, yb, xa, inv_dy;
+    int py_min, py_max;
+} thp_edge_pre;
+
+typedef struct {
+    thp_lienzo_rgb *lienzo;
+    const thp_edge_pre *edges;
+    int n_edges, X0, X1, y_ini, y_fin;
+    float sr, sg, sb;
+} thp_ssaa_job;
+
+static void *thp_ssaa_worker(void *arg) {
+    thp_ssaa_job *j = (thp_ssaa_job *)arg;
+    const int w = j->lienzo->ancho_px, h = j->lienzo->alto_px;
+    const int X0 = j->X0, X1 = j->X1, n_e = j->n_edges;
+    const thp_edge_pre *ed = j->edges;
+    const float sr = j->sr, sg = j->sg, sb = j->sb;
+    const uint8_t r8_s = (uint8_t)(sr + 0.5f), g8_s = (uint8_t)(sg + 0.5f), b8_s = (uint8_t)(sb + 0.5f);
+
+    int y0_b = j->y_ini, y1_b = j->y_fin, nb = y1_b - y0_b;
+    if (nb <= 0) return NULL;
+
+    /* Tabla de aristas activas (AET) ordenada por py_min */
+    uint16_t bucket_head[4096], next_node[16384], node_edge[16384];
+    int n_nodes = 0;
+    for (int r = 0; r < nb && r < 4096; r++) bucket_head[r] = 0xFFFFu;
+    for (int i = 0; i < n_e; i++) {
+        if (ed[i].py_max < y0_b || ed[i].py_min >= y1_b) continue;
+        int r0 = (ed[i].py_min > y0_b) ? (ed[i].py_min - y0_b) : 0;
+        if (r0 < 4096 && n_nodes < 16384) {
+            node_edge[n_nodes] = (uint16_t)i;
+            next_node[n_nodes] = bucket_head[r0];
+            bucket_head[r0] = (uint16_t)n_nodes++;
+        }
+    }
+    if (n_nodes == 0) return NULL;
+
+    uint16_t aet[512]; int n_aet = 0;
+    uint8_t hits_r[4096];
+
+    for (int py = y0_b; py < y1_b; py++) {
+        int r_idx = py - y0_b;
+        if (r_idx < 4096) {
+            for (uint16_t nd = bucket_head[r_idx]; nd != 0xFFFFu; nd = next_node[nd]) {
+                if (n_aet < 512) aet[n_aet++] = node_edge[nd];
+            }
+        }
+        if (n_aet == 0) continue;
+        uint8_t *row = j->lienzo->rgb24 + (size_t)py * (size_t)w * 3u;
+        double x_int[4][64]; int ni[4] = {0, 0, 0, 0};
+        int p_min = X1, p_max = X0;
+        double y_base = (double)h - (double)py;
+
+        int w_aet = 0;
+        for (int k_a = 0; k_a < n_aet; k_a++) {
+            uint16_t ei = aet[k_a];
+            const thp_edge_pre *e = &ed[ei];
+            if (py > e->py_max) continue;
+            aet[w_aet++] = ei;
+            const int n_sy = (w > 1600 || h > 1600) ? 1 : 2;
+            const double step_sy = 1.0 / (double)n_sy;
+            for (int sy = 0; sy < n_sy; sy++) {
+                double y_pdf = y_base - ((double)sy + 0.5) * step_sy;
+                if (y_pdf >= e->ya && y_pdf < e->yb) {
+                    int c = ni[sy];
+                    if (c < 64) {
+                        x_int[sy][c] = e->xa + (y_pdf - e->ya) * e->inv_dy;
+                        ni[sy] = c + 1;
+                    }
+                }
+            }
+        }
+        n_aet = w_aet;
+
+        const int n_sy2 = (w > 1600 || h > 1600) ? 1 : 2;
+        for (int sy = 0; sy < n_sy2; sy++) {
+            int cnt = ni[sy];
+            for (int i = 1; i < cnt; i++) {
+                double v = x_int[sy][i]; int m = i - 1;
+                while (m >= 0 && x_int[sy][m] > v) { x_int[sy][m + 1] = x_int[sy][m]; m--; }
+                x_int[sy][m + 1] = v;
+            }
+            for (int k = 0; k + 1 < cnt; k += 2) {
+                int a0 = (int)floor(x_int[sy][k]), b1 = (int)ceil(x_int[sy][k + 1]);
+                if (a0 < p_min) p_min = a0;
+                if (b1 > p_max) p_max = b1;
+            }
+        }
+        if (p_min < X0) p_min = X0;
+        if (p_max > X1) p_max = X1;
+        if (p_min >= p_max) continue;
+        memset(hits_r + p_min, 0, (size_t)(p_max - p_min));
+        for (int sy = 0; sy < n_sy2; sy++) {
+            int cnt = ni[sy];
+            for (int k = 0; k + 1 < cnt; k += 2) {
+                int s0 = (int)ceil(x_int[sy][k] * 4.0 - 0.5);
+                int s1 = (int)ceil(x_int[sy][k + 1] * 4.0 - 0.5);
+                if (s0 < p_min * 4) s0 = p_min * 4;
+                if (s1 > p_max * 4) s1 = p_max * 4;
+                if (s0 >= s1) continue;
+                int p0 = s0 >> 2, p1 = (s1 - 1) >> 2;
+                if (p0 == p1) {
+                    hits_r[p0] = (uint8_t)(hits_r[p0] + (s1 - s0));
+                } else {
+                    hits_r[p0] = (uint8_t)(hits_r[p0] + (((p0 + 1) << 2) - s0));
+                    for (int p_m = p0 + 1; p_m < p1; p_m++) hits_r[p_m] = (uint8_t)(hits_r[p_m] + 4);
+                    hits_r[p1] = (uint8_t)(hits_r[p1] + (s1 - (p1 << 2)));
+                }
+            }
+        }
+        for (int px = p_min; px < p_max; px++) {
+            uint8_t h_v = hits_r[px];
+            const uint8_t max_hv = (uint8_t)(n_sy2 * 4);
+            if (h_v == max_hv) {
+                row[px*3+0] = r8_s; row[px*3+1] = g8_s; row[px*3+2] = b8_s;
+            } else if (h_v > 0u) {
+                float a = (float)h_v / (float)max_hv, ia = 1.0f - a;
+                row[px*3+0] = (uint8_t)(row[px*3+0] * ia + sr * a + 0.5f);
+                row[px*3+1] = (uint8_t)(row[px*3+1] * ia + sg * a + 0.5f);
+                row[px*3+2] = (uint8_t)(row[px*3+2] * ia + sb * a + 0.5f);
+            }
+        }
+    }
+    return NULL;
+}
 
 static void pintar_poligono_ssaa(thp_lienzo_rgb *lienzo, const double *vx, const double *vy, int n_v, double xmin, double xmax, double ymin, double ymax, const float col[3]) {
     if (n_v < 3) return;
@@ -1875,52 +2313,23 @@ static void pintar_poligono_ssaa(thp_lienzo_rgb *lienzo, const double *vx, const
     if (Y0 < 0) Y0 = 0;
     if (Y1 > h) Y1 = h;
     if (X1 <= X0 || Y1 <= Y0) return;
+    thp_edge_pre edges[2048]; int n_e = 0;
+    for (int i = 0; i < n_v && n_e < 2048; i++) {
+        int j = (i + 1 < n_v) ? (i + 1) : 0;
+        double y0 = vy[i], y1 = vy[j];
+        if (fabs(y1 - y0) < 1e-9) continue;
+        thp_edge_pre *e = &edges[n_e++];
+        if (y0 < y1) { e->ya = y0; e->yb = y1; e->xa = vx[i]; e->inv_dy = (vx[j] - vx[i]) / (y1 - y0); }
+        else         { e->ya = y1; e->yb = y0; e->xa = vx[j]; e->inv_dy = (vx[i] - vx[j]) / (y0 - y1); }
+        e->py_min = (int)floor((double)h - e->yb);
+        e->py_max = (int)ceil((double)h - e->ya);
+    }
+    if (n_e == 0) return;
     float sr = fminf(1.0f, fmaxf(0.0f, col[0])) * 255.0f;
     float sg = fminf(1.0f, fmaxf(0.0f, col[1])) * 255.0f;
     float sb = fminf(1.0f, fmaxf(0.0f, col[2])) * 255.0f;
-    const int ss = 4;
-    const double inv_ss = 1.0 / (double)ss, w_hit = 1.0 / (double)(ss * ss);
-    for (int py = Y0; py < Y1; py++) {
-        uint8_t *row = lienzo->rgb24 + (size_t)py * (size_t)w * 3u;
-        double x_int[4][128]; int ni[4] = {0, 0, 0, 0};
-        for (int sy = 0; sy < ss; sy++) {
-            double y_pdf = (double)h - ((double)py + ((double)sy + 0.5) * inv_ss);
-            int cnt = 0;
-            for (int i = 0; i < n_v; i++) {
-                int j = (i + 1 < n_v) ? (i + 1) : 0;
-                double ya = vy[i], yb = vy[j];
-                if ((ya <= y_pdf && yb > y_pdf) || (yb <= y_pdf && ya > y_pdf)) {
-                    if (cnt < 128) x_int[sy][cnt++] = vx[i] + (y_pdf - ya) * (vx[j] - vx[i]) / (yb - ya);
-                }
-            }
-            for (int i = 0; i < cnt - 1; i++)
-                for (int j = i + 1; j < cnt; j++)
-                    if (x_int[sy][j] < x_int[sy][i]) { double tmp = x_int[sy][i]; x_int[sy][i] = x_int[sy][j]; x_int[sy][j] = tmp; }
-            ni[sy] = cnt;
-        }
-        for (int px = X0; px < X1; px++) {
-            int hits = 0;
-            for (int sy = 0; sy < ss; sy++) {
-                int cnt = ni[sy];
-                for (int k = 0; k + 1 < cnt; k += 2) {
-                    double xa = x_int[sy][k], xb = x_int[sy][k + 1];
-                    if (xb <= (double)px || xa >= (double)(px + 1)) continue;
-                    for (int sx = 0; sx < ss; sx++) {
-                        double x_p = (double)px + ((double)sx + 0.5) * inv_ss;
-                        if (x_p >= xa && x_p < xb) hits++;
-                    }
-                }
-            }
-            if (hits == ss * ss) {
-                row[px*3+0] = (uint8_t)(sr + 0.5f); row[px*3+1] = (uint8_t)(sg + 0.5f); row[px*3+2] = (uint8_t)(sb + 0.5f);
-            } else if (hits > 0) {
-                float a = (float)(hits * w_hit), ia = 1.0f - a;
-                row[px*3+0] = (uint8_t)(row[px*3+0] * ia + sr * a + 0.5f);
-                row[px*3+1] = (uint8_t)(row[px*3+1] * ia + sg * a + 0.5f);
-                row[px*3+2] = (uint8_t)(row[px*3+2] * ia + sb * a + 0.5f);
-            }
-        }
-    }
+    thp_ssaa_job j = {lienzo, edges, n_e, X0, X1, Y0, Y1, sr, sg, sb};
+    thp_ssaa_worker(&j);
 }
 
 static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, const uint8_t *flujo, size_t tam, double escala_px, const double ctm_in[6], thp_lienzo_rgb *lienzo);
@@ -1935,13 +2344,19 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
     const int w = lienzo->ancho_px, h = lienzo->alto_px;
     double ctm[6] = {ctm_in[0], ctm_in[1], ctm_in[2], ctm_in[3], ctm_in[4], ctm_in[5]}, pila[16][6];
     double vx_b[1024], vy_b[1024], cur_x = 0.0, cur_y = 0.0; int n_vb = 0, has_bez = 0;
-    int sp = 0, n_num = 0, n_pts = 0, n_re_q = 0, ocg_skip = 0, bx_depth = 0, clip_x1 = w, clip_st[16], tr_mode = 0, sm_clip_x0 = 0; double re_q[8][4];
-    int is_ko = (vpag.ptr && thp_buscar_clave(vpag, "/K") != NULL);
+    int sp = 0, n_num = 0, n_pts = 0, n_re_q = 0, ocg_skip = 0, bx_depth = 0, clip_x1 = w, clip_st[16], tr_mode = 0, n_tj_bt = 0, sm_clip_x0 = 0; double re_q[8][4];
+    int is_ko = 0;
+    if (vpag.ptr) {
+        const uint8_t *pk = thp_buscar_clave(vpag, "/K");
+        if (pk) { pk = saltar_blancos_flujo(pk, vpag.ptr + vpag.tam); if (pk + 4 <= vpag.ptr + vpag.tam && memcmp(pk, "true", 4) == 0) is_ko = 1; }
+    }
     uint8_t *ko_bg = NULL; if (is_ko) { size_t bsz = (size_t)w * (size_t)h * 3u; ko_bg = (uint8_t *)malloc(bsz); if (ko_bg) memcpy(ko_bg, lienzo->rgb24, bsz); }
-    double nums[32], min_x = 0.0, max_x = 0.0, min_y = 0.0, max_y = 0.0, lw = 1.0, miter_lim = 10.0, tf_sz = 12.0, td_x = 0.0; int line_join = 0;
-    float col[3] = {0,0,0}, col_s[3] = {0,0,0}, alpha = 1.0f;
+    double nums[32], min_x = 0.0, max_x = 0.0, min_y = 0.0, max_y = 0.0, lw = 1.0, miter_lim = 10.0, tf_sz = 12.0, td_x = 0.0, td_y = 0.0; int line_join = 0, line_cap = 0;
+    float col[3] = {0,0,0}, col_s[3] = {0,0,0}, alpha = 1.0f, sm_alpha = 1.0f;
+    float st_alpha[16], st_sm_alpha[16]; int st_mul[16];
     int multiply = 0, cs_mode = 0, cs_oid = -1;
-    char ult_nombre[64] = {0}, pen_nombre[64] = {0};
+    char ult_nombre[64] = {0}, pen_nombre[64] = {0}, tf_nombre[64] = {0};
+    char ult_str[128] = {0}; size_t ult_str_len = 0; 
     const uint8_t *p = flujo, *fin = flujo + tam;
 
     while (p < fin) {
@@ -1961,18 +2376,31 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
             continue;
         }
         if (*p == 0x28u) {
-            int par = 1; p++;
+            int par = 1; p++; ult_str_len = 0; 
             while (p < fin && par > 0) {
-                if (*p == 0x5Cu && p + 1 < fin) { p += 2; continue; }
-                if (*p == 0x28u) par++;
-                else if (*p == 0x29u) par--;
+                if (*p == 0x5Cu && p + 1 < fin) {
+                    p++;
+                    if (ult_str_len < sizeof(ult_str) - 1u) ult_str[ult_str_len++] = (char)*p;
+                    p++; continue;
+                }
+                if (*p == 0x28u) { par++; if (ult_str_len < sizeof(ult_str) - 1u) ult_str[ult_str_len++] = (char)*p; }
+                else if (*p == 0x29u) { par--; if (par > 0 && ult_str_len < sizeof(ult_str) - 1u) ult_str[ult_str_len++] = (char)*p; }
+                else { if (ult_str_len < sizeof(ult_str) - 1u) ult_str[ult_str_len++] = (char)*p; }
                 p++;
             }
+            ult_str[ult_str_len] = 0;
             continue;
         }
         if (*p == 0x3Cu && (p + 1 >= fin || p[1] != 0x3Cu)) {
-            while (p < fin && *p != 0x3Eu) p++;
+            p++; ult_str_len = 0;  int hi = -1;
+            while (p < fin && *p != 0x3Eu) {
+                uint8_t c = *p++;
+                int nib = (c >= 0x30u && c <= 0x39u) ? (int)(c - 0x30u) : ((c >= 0x61u && c <= 0x66u) ? (int)(c - 0x61u + 10) : ((c >= 0x41u && c <= 0x46u) ? (int)(c - 0x41u + 10) : -1));
+                if (nib < 0) continue;
+                if (hi < 0) hi = nib; else { if (ult_str_len < sizeof(ult_str) - 1u) ult_str[ult_str_len++] = (char)((hi << 4) | nib); hi = -1; }
+            }
             if (p < fin) p++;
+            ult_str[ult_str_len] = 0;
             continue;
         }
         double v = 0.0;
@@ -2012,30 +2440,64 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
             }
             n_num = 0; continue;
         }
-        if (tl == 1 && *t0 == 0x71u) { if (sp < 15) { memcpy(pila[sp], ctm, sizeof(ctm)); clip_st[sp] = clip_x1; sp++; } n_num = 0; }
-        else if (tl == 1 && *t0 == 0x51u) { if (sp > 0) { sp--; memcpy(ctm, pila[sp], sizeof(ctm)); clip_x1 = clip_st[sp]; } tr_mode = 0; n_num = 0; }
+        if (tl == 1 && *t0 == 0x71u) { if (sp < 15) { memcpy(pila[sp], ctm, sizeof(ctm)); clip_st[sp] = clip_x1; st_alpha[sp] = alpha; st_sm_alpha[sp] = sm_alpha; st_mul[sp] = multiply; sp++; } n_num = 0; }
+        else if (tl == 1 && *t0 == 0x51u) { if (sp > 0) { sp--; memcpy(ctm, pila[sp], sizeof(ctm)); clip_x1 = clip_st[sp]; alpha = st_alpha[sp]; sm_alpha = st_sm_alpha[sp]; multiply = st_mul[sp]; } tr_mode = 0; n_num = 0; }
         else if (tl == 1 && *t0 == 0x77u && n_num >= 1) { lw = nums[n_num-1]; n_num = 0; }
         else if (tl == 1 && *t0 == 0x6Au && n_num >= 1) { line_join = (int)nums[n_num-1]; n_num = 0; }
+        else if (tl == 1 && *t0 == 0x4Au && n_num >= 1) { line_cap = (int)nums[n_num-1]; n_num = 0; }
         else if (tl == 1 && *t0 == 0x4Du && n_num >= 1) { miter_lim = nums[n_num-1]; n_num = 0; }
-        else if (tl == 2 && memcmp(t0, "Tf", 2) == 0 && n_num >= 1) { tf_sz = nums[n_num-1]; n_num = 0; }
-        else if (tl == 2 && memcmp(t0, "Tr", 2) == 0 && n_num >= 1) { tr_mode = (int)nums[n_num-1]; n_num = 0; }
-        else if (tl == 2 && memcmp(t0, "Td", 2) == 0 && n_num >= 2) { td_x = nums[n_num-2]; n_num = 0; }
+        else if (tl == 2 && memcmp(t0, "Tf", 2) == 0 && n_num >= 1) { tf_sz = nums[n_num-1]; memcpy(tf_nombre, ult_nombre, sizeof(tf_nombre)); n_num = 0; }
+        else if (tl == 2 && memcmp(t0, "Tr", 2) == 0 && n_num >= 1) { tr_mode = (int)nums[n_num-1]; n_tj_bt = 0; n_num = 0; }
+        else if (tl == 2 && memcmp(t0, "Td", 2) == 0 && n_num >= 2) { td_x = nums[n_num-2]; td_y = nums[n_num-1]; n_num = 0; }
         else if (tl == 2 && memcmp(t0, "cm", 2) == 0 && n_num >= 6) {
             double m_in[6] = {nums[n_num-6], nums[n_num-5], nums[n_num-4], nums[n_num-3], nums[n_num-2], nums[n_num-1]};
             mult_afines_6(m_in, ctm, ctm); n_num = 0;
         } else if (tl == 2 && (memcmp(t0, "cs", 2) == 0 || memcmp(t0, "CS", 2) == 0)) {
             if (strcmp(ult_nombre, "Pattern") == 0) cs_mode = 5;
-            else if (doc) {
+            else if (strcmp(ult_nombre, "DeviceCMYK") == 0 || strcmp(ult_nombre, "DeviceRGB") == 0 || strcmp(ult_nombre, "DeviceGray") == 0) {
+                cs_mode = 0; cs_oid = -1;
+                col[0] = col[1] = col[2] = 0.0f;
+            } else if (doc) {
                 cs_oid = buscar_ref_subdicc(doc, vpag, "/ColorSpace", ult_nombre, strlen(ult_nombre));
-                if (cs_oid > 0) {
-                    thp_vista vcs = thp_resolver_objeto(doc, cs_oid);
-                    if (vcs.ptr) {
-                        if (thp_buscar_clave(vcs, "/Separation")) cs_mode = 1;
-                        else if (thp_buscar_clave(vcs, "/DeviceN")) cs_mode = 2;
-                        else if (thp_buscar_clave(vcs, "/Indexed")) cs_mode = 3;
-                        else if (thp_buscar_clave(vcs, "/Lab")) cs_mode = 4;
-                        else cs_mode = 0;
-                    }
+                thp_vista vcs = (cs_oid > 0) ? thp_resolver_objeto(doc, cs_oid) : buscar_vista_subdicc_inline(doc, vpag, "/ColorSpace", ult_nombre, strlen(ult_nombre));
+                if (vcs.ptr) {
+                    if (thp_buscar_clave(vcs, "/Separation")) {
+                        cs_mode = 1;
+                        /* Color inicial Separation = tinta 1.0 (ISO 32000-1 Tabla 74) */
+                        int id_fn = -1; thp_vista vfn_in = vcs;
+                        const uint8_t *pd = (const uint8_t *)memmem(vcs.ptr, vcs.tam, "<<", 2);
+                        if (pd) { vfn_in.ptr = pd; vfn_in.tam = (size_t)(vcs.ptr + vcs.tam - pd); }
+                        else {
+                            const uint8_t *pr = (const uint8_t *)memmem(vcs.ptr, vcs.tam, " 0 R", 4);
+                            if (pr) { while (pr > vcs.ptr && isdigit(pr[-1])) pr--; id_fn = (int)strtol((const char *)pr, NULL, 10); }
+                        }
+                        evaluar_funcion_pdf_rgb_t(doc, id_fn, vfn_in, 1.0, 0, col);
+                    } else if (thp_buscar_clave(vcs, "/DeviceN")) {
+                        cs_mode = 2;
+                        int id_fn = -1; thp_vista vfn_in = vcs;
+                        const uint8_t *pd = (const uint8_t *)memmem(vcs.ptr, vcs.tam, "<<", 2);
+                        if (pd) { vfn_in.ptr = pd; vfn_in.tam = (size_t)(vcs.ptr + vcs.tam - pd); }
+                        else {
+                            const uint8_t *pr = (const uint8_t *)memmem(vcs.ptr, vcs.tam, " 0 R", 4);
+                            if (pr) { while (pr > vcs.ptr && isdigit(pr[-1])) pr--; id_fn = (int)strtol((const char *)pr, NULL, 10); }
+                        }
+                        evaluar_funcion_pdf_rgb_t(doc, id_fn, vfn_in, 1.0, 0, col);
+                    } else if (thp_buscar_clave(vcs, "/Indexed")) {
+                        cs_mode = 3;
+                        /* Color inicial Indexed = entrada 0 de la paleta */
+                        const uint8_t *ph = (const uint8_t *)memchr(vcs.ptr, 0x3Cu, vcs.tam);
+                        if (ph && (ph + 1 >= vcs.ptr + vcs.tam || ph[1] != 0x3Cu)) {
+                            ph++; uint8_t pal0[3] = {0,0,0}; size_t pl = 0; int hi = -1;
+                            for (; ph < vcs.ptr + vcs.tam && *ph != 0x3Eu && pl < 3; ph++) {
+                                uint8_t c = *ph;
+                                int nib = (c >= 0x30u && c <= 0x39u) ? (int)(c - 0x30u) : ((c >= 0x61u && c <= 0x66u) ? (int)(c - 0x61u + 10) : ((c >= 0x41u && c <= 0x46u) ? (int)(c - 0x41u + 10) : -1));
+                                if (nib < 0) continue;
+                                if (hi < 0) hi = nib; else { pal0[pl++] = (uint8_t)((hi << 4) | nib); hi = -1; }
+                            }
+                            if (pl == 3) { col[0] = pal0[0]/255.0f; col[1] = pal0[1]/255.0f; col[2] = pal0[2]/255.0f; }
+                        }
+                    } else if (thp_buscar_clave(vcs, "/Lab")) cs_mode = 4;
+                    else cs_mode = 0;
                 }
             }
             n_num = 0;
@@ -2056,7 +2518,7 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
                             double pbb[4] = {0,0,20,20}; (void)thp_leer_vector_reales(doc, vpat, "/BBox", pbb, 4);
                             int tw = (int)llround(fabs(pbb[2]-pbb[0])), th_p = (int)llround(fabs(pbb[3]-pbb[1])); if (tw<1||tw>256) tw=20; if (th_p<1||th_p>256) th_p=20;
                             uint8_t *tbuf = (uint8_t *)calloc((size_t)tw*(size_t)th_p*3u, 1u);
-                            if (tbuf) { thp_lienzo_rgb tlz={tw,th_p,tbuf}; thp_cs_exec_direct(doc, vpat, pfl, ptam, 1.0, &tlz); double sr=0,sg=0,sb=0; int np=tw*th_p; for(int k=0;k<np;k++){sr+=tbuf[k*3+0];sg+=tbuf[k*3+1];sb+=tbuf[k*3+2];} col[0]=(float)(sr/(np*255.0)); col[1]=(float)(sg/(np*255.0)); col[2]=(float)(sb/(np*255.0)); free(tbuf); }
+                            static int pat_rec_d = 0; if (tbuf && pat_rec_d < 3) { pat_rec_d++; thp_lienzo_rgb tlz={tw,th_p,tbuf}; thp_cs_exec_direct(doc, vpat, pfl, ptam, 1.0, &tlz); pat_rec_d--; double sr=0,sg=0,sb=0; int np=tw*th_p; for(int k=0;k<np;k++){sr+=tbuf[k*3+0];sg+=tbuf[k*3+1];sb+=tbuf[k*3+2];} col[0]=(float)(sr/(np*255.0)); col[1]=(float)(sg/(np*255.0)); col[2]=(float)(sb/(np*255.0)); } free(tbuf);
                             free(pfl);
                         }
                     } else if (ptype == 2) {
@@ -2076,10 +2538,20 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
                     }
                 }
                 evaluar_funcion_pdf_rgb(doc, id_fn, vcs, col);
-            } else if (cs_mode == 3 && doc && cs_oid > 0 && n_num >= 1) {
+            } else if (cs_mode == 3 && doc && n_num >= 1) {
                 int idx = (int)llround(nums[n_num-1]);
-                thp_vista vcs = thp_resolver_objeto(doc, cs_oid);
-                const uint8_t *ph = (const uint8_t *)memchr(vcs.ptr, 0x3Cu, vcs.tam);
+                thp_vista vcs = (cs_oid > 0) ? thp_resolver_objeto(doc, cs_oid) : buscar_vista_subdicc_inline(doc, vpag, "/ColorSpace", pen_nombre[0] ? pen_nombre : ult_nombre, strlen(pen_nombre[0] ? pen_nombre : ult_nombre));
+                int hival = 255;
+                if (vcs.ptr) {
+                    const uint8_t *pi = thp_buscar_clave(vcs, "/Indexed");
+                    const uint8_t *q = pi ? pi : vcs.ptr, *qf = vcs.ptr + vcs.tam;
+                    while (q < qf && *q != 0x2Fu) q++;
+                    if (q < qf) { q++; while (q < qf && *q > 0x20u && *q != 0x3Cu && *q != 0x5Bu) q++; }
+                    while (q < qf && !isdigit(*q) && *q != 0x3Cu) q++;
+                    if (q < qf && isdigit(*q)) hival = (int)strtol((const char *)q, NULL, 10);
+                }
+                if (idx < 0) idx = 0; else if (idx > hival) idx = hival;
+                const uint8_t *ph = vcs.ptr ? (const uint8_t *)memchr(vcs.ptr, 0x3Cu, vcs.tam) : NULL;
                 if (ph) {
                     ph++;
                     uint8_t pal[768]; size_t pl = 0; int hi = -1;
@@ -2119,18 +2591,59 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
             if (vgs.ptr) {
                 const uint8_t *pca = thp_buscar_clave(vgs, "/ca");
                 if (pca) alpha = (float)strtod((const char *)pca, NULL);
-                if (thp_buscar_clave(vgs, "/Multiply")) multiply = 1;
-                if (thp_buscar_clave(vgs, "/SMask")) {
-                    int id_g = thp_leer_ref_clave(vgs, "/G");
-                    if (id_g > 0) {
-                        size_t mtam = 0;
-                        uint8_t *mfl = thp_extraer_flujo_objeto(doc, id_g, &mtam, NULL);
-                        if (mfl) { alpha = (float)strtod((const char *)mfl, NULL); double bc_v[3] = {0,0,0};
-                    if (thp_leer_vector_reales(doc, vgs, "/BC", bc_v, 3) >= 1) {
-                        double m_nums[8]; int nm = 0; const uint8_t *mp = mfl, *mf = mfl + mtam;
-                        while (mp < mf && nm < 8) { mp = saltar_blancos_flujo(mp, mf); double mv=0; if (leer_real_rapido(&mp, mf, &mv)) m_nums[nm++] = mv; else mp++; }
-                        if (nm >= 5) { sm_clip_x0 = (int)llround((m_nums[1] + m_nums[3]) * escala_px); alpha = (float)bc_v[0]; }
-                    } int id_tr = thp_leer_ref_clave(vgs, "/TR"); if (id_tr > 0) { thp_vista vtr = thp_resolver_objeto(doc, id_tr); double c0v[1]={0}, c1v[1]={1}; if (thp_leer_vector_reales(doc, vtr, "/C0", c0v, 1)==1 && thp_leer_vector_reales(doc, vtr, "/C1", c1v, 1)==1) alpha = (float)(c0v[0] + alpha*(c1v[0]-c0v[0])); } free(mfl); }
+                const uint8_t *pbm = thp_buscar_clave(vgs, "/BM");
+                if (pbm) {
+                    const uint8_t *q = pbm, *qf = vgs.ptr + vgs.tam;
+                    while (q < qf && *q <= 0x20u) q++;
+                    int is_arr = (q < qf && *q == 0x5Bu);
+                    if (is_arr) q++;
+                    while (q < qf) {
+                        while (q < qf && *q <= 0x20u) q++;
+                        if (q >= qf || (is_arr && *q == 0x5Du)) break;
+                        if (*q == 0x2Fu) {
+                            q++;
+                            const uint8_t *b0 = q;
+                            while (q < qf && *q > 0x20u && *q != 0x2Fu && *q != 0x5Du && *q != 0x3Eu) q++;
+                            size_t bl = (size_t)(q - b0);
+                            if ((bl == 6 && memcmp(b0, "Normal", 6) == 0) || (bl == 10 && memcmp(b0, "Compatible", 10) == 0)) { multiply = 0; break; }
+                            if (bl == 8 && memcmp(b0, "Multiply", 8) == 0) { multiply = 1; break; }
+                            if (bl == 3 && memcmp(b0, "Hue", 3) == 0) { multiply = 12; break; }
+                            if (bl == 10 && memcmp(b0, "Saturation", 10) == 0) { multiply = 13; break; }
+                            if (bl == 5 && memcmp(b0, "Color", 5) == 0) { multiply = 14; break; }
+                            if (bl == 10 && memcmp(b0, "Luminosity", 10) == 0) { multiply = 15; break; }
+                            if (!is_arr) break;
+                        } else break;
+                    }
+                }
+                const uint8_t *psm = thp_buscar_clave(vgs, "/SMask");
+                if (psm) {
+                    const uint8_t *qs = saltar_blancos_flujo(psm, vgs.ptr + vgs.tam);
+                    if (qs + 5 <= vgs.ptr + vgs.tam && memcmp(qs, "/None", 5) == 0) {
+                        sm_alpha = 1.0f; sm_clip_x0 = 0;
+                    } else {
+                        int id_g = thp_leer_ref_clave(vgs, "/G");
+                        if (id_g > 0) {
+                            size_t mtam = 0;
+                            uint8_t *mfl = thp_extraer_flujo_objeto(doc, id_g, &mtam, NULL);
+                            if (mfl) {
+                                sm_alpha = (float)strtod((const char *)mfl, NULL);
+                                sm_clip_x0 = 0;
+                                double bc_v[3] = {0,0,0};
+                                if (thp_leer_vector_reales(doc, vgs, "/BC", bc_v, 3) >= 1) {
+                                    double m_nums[8]; int nm = 0; const uint8_t *mp = mfl, *mf = mfl + mtam;
+                                    while (mp < mf && nm < 8) { mp = saltar_blancos_flujo(mp, mf); double mv=0; if (leer_real_rapido(&mp, mf, &mv)) m_nums[nm++] = mv; else mp++; }
+                                    if (nm >= 5) { sm_clip_x0 = (int)llround((m_nums[1] + m_nums[3]) * escala_px); sm_alpha = (float)bc_v[0]; }
+                                }
+                                int id_tr = thp_leer_ref_clave(vgs, "/TR");
+                                if (id_tr > 0) {
+                                    thp_vista vtr = thp_resolver_objeto(doc, id_tr);
+                                    double c0v[1]={0}, c1v[1]={1};
+                                    if (thp_leer_vector_reales(doc, vtr, "/C0", c0v, 1)==1 && thp_leer_vector_reales(doc, vtr, "/C1", c1v, 1)==1)
+                                        sm_alpha = (float)(c0v[0] + sm_alpha*(c1v[0]-c0v[0]));
+                                }
+                                free(mfl);
+                            }
+                        }
                     }
                 }
             }
@@ -2164,17 +2677,73 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
             int id_xo = buscar_ref_subdicc(doc, vpag, "/XObject", ult_nombre, strlen(ult_nombre));
             if (id_xo > 0) {
                 thp_vista vxo = thp_resolver_objeto(doc, id_xo);
+                int oc_xo_off = 0;
+                int id_oc_xo = thp_leer_ref_clave(vxo, "/OC");
+                if (id_oc_xo > 0) {
+                    thp_vista vcat = thp_resolver_objeto(doc, 1);
+                    const uint8_t *poff = vcat.ptr ? thp_buscar_clave(vcat, "/OFF") : NULL;
+                    if (poff) {
+                        char pat_ref[32]; int pr_l = snprintf(pat_ref, sizeof(pat_ref), "%d 0 R", id_oc_xo);
+                        if (pr_l > 0 && strstr((const char *)poff, pat_ref)) oc_xo_off = 1;
+                    }
+                }
+                if (oc_xo_off) { n_num = 0; continue; }
                 if (thp_buscar_clave(vxo, "/Form")) {
                     static int cache_form_oid = -1;
                     static uint8_t *cache_form_buf = NULL;
                     static size_t cache_form_len = 0;
-                    if (cache_form_oid != id_xo) {
-                        free(cache_form_buf);
-                        cache_form_buf = thp_extraer_flujo_objeto(doc, id_xo, &cache_form_len, NULL);
-                        cache_form_oid = cache_form_buf ? id_xo : -1;
-                    }
                     static int form_depth = 0;
-                    if (cache_form_buf && cache_form_len > 0 && form_depth < 8) { form_depth++; thp_cs_exec_direct_ctm(doc, vxo, cache_form_buf, cache_form_len, escala_px, ctm, lienzo); form_depth--; }
+                    if (form_depth > 0) {
+                        if (form_depth < 8) {
+                            size_t fl_loc = 0;
+                            uint8_t *fb_loc = thp_extraer_flujo_objeto(doc, id_xo, &fl_loc, NULL);
+                            if (fb_loc && fl_loc > 0) { form_depth++; thp_cs_exec_direct_ctm(doc, vxo, fb_loc, fl_loc, escala_px, ctm, lienzo); form_depth--; }
+                            free(fb_loc);
+                        }
+                    } else {
+                        if (cache_form_oid != id_xo) {
+                            free(cache_form_buf);
+                            cache_form_buf = thp_extraer_flujo_objeto(doc, id_xo, &cache_form_len, NULL);
+                            cache_form_oid = cache_form_buf ? id_xo : -1;
+                        }
+                    static int bmp_form_oid = -1, bmp_w = 0, bmp_h = 0, bmp_n_spans = 0;
+                    static double bmp_ctm[6] = {0};
+                    static uint8_t *bmp_rgb = NULL;
+                    static uint32_t *bmp_sp_off = NULL, *bmp_sp_len = NULL;
+                    if (cache_form_buf && cache_form_len > 0 && form_depth == 0 && cache_form_len > 8192u && (size_t)w * (size_t)h <= 1200000u) {
+                        size_t np = (size_t)w * (size_t)h;
+                        if (bmp_form_oid != id_xo || bmp_w != w || bmp_h != h || memcmp(bmp_ctm, ctm, sizeof(ctm)) != 0 || !bmp_rgb) {
+                            free(bmp_rgb); free(bmp_sp_off); free(bmp_sp_len);
+                            bmp_rgb = (uint8_t *)malloc(np * 3u);
+                            bmp_sp_off = (uint32_t *)malloc(262144u * sizeof(uint32_t));
+                            bmp_sp_len = (uint32_t *)malloc(262144u * sizeof(uint32_t));
+                            bmp_n_spans = 0;
+                            if (bmp_rgb && bmp_sp_off && bmp_sp_len) {
+                                memcpy(bmp_rgb, lienzo->rgb24, np * 3u);
+                                thp_lienzo_rgb l1 = {w, h, bmp_rgb};
+                                form_depth++;
+                                thp_cs_exec_direct_ctm(doc, vxo, cache_form_buf, cache_form_len, escala_px, ctm, &l1);
+                                form_depth--;
+                                size_t k = 0;
+                                while (k < np && bmp_n_spans < 262143) {
+                                    while (k < np && bmp_rgb[k*3+0] == lienzo->rgb24[k*3+0] && bmp_rgb[k*3+1] == lienzo->rgb24[k*3+1] && bmp_rgb[k*3+2] == lienzo->rgb24[k*3+2]) k++;
+                                    if (k >= np) break;
+                                    size_t s0 = k;
+                                    while (k < np && (bmp_rgb[k*3+0] != lienzo->rgb24[k*3+0] || bmp_rgb[k*3+1] != lienzo->rgb24[k*3+1] || bmp_rgb[k*3+2] != lienzo->rgb24[k*3+2])) k++;
+                                    bmp_sp_off[bmp_n_spans] = (uint32_t)(s0 * 3u);
+                                    bmp_sp_len[bmp_n_spans] = (uint32_t)((k - s0) * 3u);
+                                    bmp_n_spans++;
+                                }
+                                memcpy(lienzo->rgb24, bmp_rgb, np * 3u);
+                                bmp_form_oid = id_xo; bmp_w = w; bmp_h = h; memcpy(bmp_ctm, ctm, sizeof(ctm));
+                            }
+                        } else if (bmp_rgb && bmp_sp_off && bmp_sp_len) {
+                            for (int s = 0; s < bmp_n_spans; s++) {
+                                memcpy(lienzo->rgb24 + bmp_sp_off[s], bmp_rgb + bmp_sp_off[s], bmp_sp_len[s]);
+                            }
+                        }
+                    } else if (cache_form_buf && cache_form_len > 0 && form_depth < 8) { form_depth++; thp_cs_exec_direct_ctm(doc, vxo, cache_form_buf, cache_form_len, escala_px, ctm, lienzo); form_depth--; }
+                    }
                 } else if (thp_buscar_clave(vxo, "/Image")) {
                     if (thp_buscar_clave(vxo, "/CCITTFaxDecode")) {
                         const uint8_t *pdp = thp_buscar_clave(vxo, "/DecodeParms");
@@ -2219,25 +2788,110 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
                     } else {
                         long w_im = thp_leer_entero_clave(doc, vxo, "/Width", 1);
                         long h_im = thp_leer_entero_clave(doc, vxo, "/Height", 1);
-                        int ch_im = thp_buscar_clave(vxo, "/DeviceGray") ? 1 : 3;
-                        int id_sm = thp_leer_ref_clave(vxo, "/SMask"); float sm_a = 1.0f; if (id_sm > 0) { size_t sl=0; uint8_t *sb=thp_extraer_flujo_objeto(doc, id_sm, &sl, NULL); if (sb && sl>0) sm_a = sb[0]/255.0f; free(sb); }
-                        double mkr[6]={-1,-1,-1,-1,-1,-1}; int has_mk = (thp_leer_vector_reales(doc, vxo, "/Mask", mkr, 6) == 6);
+                        int es_idx_im = (thp_buscar_clave(vxo, "/Indexed") != NULL);
+                        int ch_im = es_idx_im ? 1 : (thp_buscar_clave(vxo, "/DeviceGray") ? 1 : 3);
+                        uint8_t idx_pal[768]; size_t idx_pal_len = 0; int idx_hival = 255;
+                        double idx_dec[2] = {0.0, 255.0}; int has_idx_dec = 0;
+                        if (es_idx_im) {
+                            const uint8_t *pi = thp_buscar_clave(vxo, "/Indexed");
+                            if (pi) {
+                                const uint8_t *q = pi, *qf = vxo.ptr + vxo.tam;
+                                while (q < qf && *q != 0x2Fu) q++;
+                                if (q < qf) { q++; while (q < qf && *q > 0x20u && *q != 0x3Cu && *q != 0x5Bu) q++; }
+                                while (q < qf && !isdigit(*q) && *q != 0x3Cu) q++;
+                                if (q < qf && isdigit(*q)) idx_hival = (int)strtol((const char *)q, NULL, 10);
+                                const uint8_t *ph = (const uint8_t *)memchr(q, 0x3Cu, (size_t)(qf - q));
+                                if (ph && (ph + 1 >= qf || ph[1] != 0x3Cu)) {
+                                    ph++; int hi = -1;
+                                    for (; ph < qf && *ph != 0x3Eu && idx_pal_len < sizeof(idx_pal); ph++) {
+                                        uint8_t c = *ph;
+                                        int nib = (c >= 0x30u && c <= 0x39u) ? (int)(c - 0x30u) : ((c >= 0x61u && c <= 0x66u) ? (int)(c - 0x61u + 10) : ((c >= 0x41u && c <= 0x46u) ? (int)(c - 0x41u + 10) : -1));
+                                        if (nib < 0) continue;
+                                        if (hi < 0) hi = nib; else { idx_pal[idx_pal_len++] = (uint8_t)((hi << 4) | nib); hi = -1; }
+                                    }
+                                }
+                            }
+                            if (thp_leer_vector_reales(doc, vxo, "/Decode", idx_dec, 2) == 2) has_idx_dec = 1;
+                        }
+                        int id_sm = thp_leer_ref_clave(vxo, "/SMask");
+                        uint8_t *sm_buf = NULL; size_t sm_len = 0; long sm_w = 0, sm_h = 0;
+                        if (id_sm > 0) {
+                            thp_vista vsm = thp_resolver_objeto(doc, id_sm);
+                            sm_w = thp_leer_entero_clave(doc, vsm, "/Width", 1);
+                            sm_h = thp_leer_entero_clave(doc, vsm, "/Height", 1);
+                            sm_buf = thp_extraer_flujo_objeto(doc, id_sm, &sm_len, NULL);
+                        }
+                        int id_mk_im = thp_leer_ref_clave(vxo, "/Mask");
+                        uint8_t *mk_buf = NULL; size_t mk_len = 0; long mk_w = 0, mk_h = 0;
+                        if (id_mk_im > 0) {
+                            thp_vista vmk = thp_resolver_objeto(doc, id_mk_im);
+                            mk_w = thp_leer_entero_clave(doc, vmk, "/Width", 1);
+                            mk_h = thp_leer_entero_clave(doc, vmk, "/Height", 1);
+                            mk_buf = thp_extraer_flujo_objeto(doc, id_mk_im, &mk_len, NULL);
+                        }
+                        double mkr[6]={-1,-1,-1,-1,-1,-1}; int has_mk = (id_mk_im <= 0 && thp_leer_vector_reales(doc, vxo, "/Mask", mkr, 6) == 6);
                         size_t itam = 0;
                         uint8_t *ibuf = thp_extraer_flujo_objeto(doc, id_xo, &itam, NULL);
                         if (ibuf && w_im > 0 && w_im <= 65536L && h_im > 0 && h_im <= 65536L && itam >= (size_t)w_im * (size_t)h_im * (size_t)ch_im) {
-                            float ea = alpha * sm_a, ia = 1.0f - ea;
-                            for (int py = 0; py < h; py++) {
-                                int ry = (int)(((int64_t)py * h_im) / h);
+                            /* Destino segun CTM (imagen ocupa [0,1]x[0,1] en espacio usuario) */
+                            double dx0 = ctm[4] * escala_px, dx1 = (ctm[4] + ctm[0]) * escala_px;
+                            double dy0 = (double)h - (ctm[5] + ctm[3]) * escala_px, dy1 = (double)h - ctm[5] * escala_px;
+                            if (fabs(ctm[0]) < 1e-6 || fabs(ctm[3]) < 1e-6) { dx0 = 0; dx1 = w; dy0 = 0; dy1 = h; }
+                            int ix0 = (int)floor(fmin(dx0, dx1)), ix1 = (int)ceil(fmax(dx0, dx1));
+                            int iy0 = (int)floor(fmin(dy0, dy1)), iy1 = (int)ceil(fmax(dy0, dy1));
+                            if (ix0 < 0) ix0 = 0;
+                            if (ix1 > w) ix1 = w;
+                            if (iy0 < 0) iy0 = 0;
+                            if (iy1 > h) iy1 = h;
+                            int dw = (ix1 > ix0) ? (ix1 - ix0) : 1, dh = (iy1 > iy0) ? (iy1 - iy0) : 1;
+                            for (int py = iy0; py < iy1; py++) {
+                                double fy = (double)(py - iy0 + 0.5) / (double)dh;
+                                int ry = (int)(fy * (double)h_im); if (ry >= h_im) ry = (int)h_im - 1;
                                 uint8_t *row_d = lienzo->rgb24 + (size_t)py * (size_t)w * 3u;
                                 const uint8_t *row_s = ibuf + (size_t)ry * (size_t)(w_im * ch_im);
-                                for (int px = 0; px < w; px++) {
-                                    int rx = (int)(((int64_t)px * w_im) / w);
-                                    if (ch_im == 3) {
+                                for (int px = ix0; px < ix1; px++) {
+                                    double fx = (double)(px - ix0 + 0.5) / (double)dw;
+                                    int rx = (int)(fx * (double)w_im); if (rx >= w_im) rx = (int)w_im - 1;
+                                    if (mk_buf && mk_w > 0 && mk_h > 0) {
+                                        int mx = (int)(fx * (double)mk_w); if (mx >= mk_w) mx = (int)mk_w - 1;
+                                        int my = (int)(fy * (double)mk_h); if (my >= mk_h) my = (int)mk_h - 1;
+                                        size_t row_b = (size_t)((mk_w + 7) / 8);
+                                        size_t boff = (size_t)my * row_b + (size_t)(mx >> 3);
+                                        if (boff < mk_len) {
+                                            int bit = (mk_buf[boff] >> (7 - (mx & 7))) & 1;
+                                            if (bit != 0) continue; /* ImageMask: bit 1 = transparente */
+                                        }
+                                    }
+                                    float sm_a = 1.0f;
+                                    if (sm_buf && sm_w > 0 && sm_h > 0) {
+                                        int mx = (int)(fx * (double)sm_w); if (mx >= sm_w) mx = (int)sm_w - 1;
+                                        int my = (int)(fy * (double)sm_h); if (my >= sm_h) my = (int)sm_h - 1;
+                                        size_t soff = (size_t)my * (size_t)sm_w + (size_t)mx;
+                                        if (soff < sm_len) sm_a = sm_buf[soff] / 255.0f;
+                                    }
+                                    float ea = alpha * sm_alpha * sm_a, ia = 1.0f - ea;
+                                    if (es_idx_im) {
+                                        double s_raw = (double)row_s[rx];
+                                        int idx_v = has_idx_dec ? (int)llround(idx_dec[0] + s_raw * (idx_dec[1] - idx_dec[0]) / 255.0) : (int)s_raw;
+                                        if (idx_v < 0) idx_v = 0;
+                                        if (idx_v > idx_hival) idx_v = idx_hival;
+                                        if ((size_t)(idx_v * 3 + 2) < idx_pal_len) {
+                                            uint8_t sr = idx_pal[idx_v*3+0], sg = idx_pal[idx_v*3+1], sb = idx_pal[idx_v*3+2];
+                                            row_d[px*3+0] = (uint8_t)(row_d[px*3+0]*ia + sr*ea + 0.5f);
+                                            row_d[px*3+1] = (uint8_t)(row_d[px*3+1]*ia + sg*ea + 0.5f);
+                                            row_d[px*3+2] = (uint8_t)(row_d[px*3+2]*ia + sb*ea + 0.5f);
+                                        }
+                                    } else if (ch_im == 3) {
                                         uint8_t sr = row_s[rx*3+0], sg = row_s[rx*3+1], sb = row_s[rx*3+2];
                                         if (has_mk && sr>=mkr[0] && sr<=mkr[1] && sg>=mkr[2] && sg<=mkr[3] && sb>=mkr[4] && sb<=mkr[5]) continue;
-                                        row_d[px*3+0] = (uint8_t)(row_d[px*3+0]*ia + sr*ea + 0.5f); row_d[px*3+1] = (uint8_t)(row_d[px*3+1]*ia + sg*ea + 0.5f); row_d[px*3+2] = (uint8_t)(row_d[px*3+2]*ia + sb*ea + 0.5f);
+                                        row_d[px*3+0] = (uint8_t)(row_d[px*3+0]*ia + sr*ea + 0.5f);
+                                        row_d[px*3+1] = (uint8_t)(row_d[px*3+1]*ia + sg*ea + 0.5f);
+                                        row_d[px*3+2] = (uint8_t)(row_d[px*3+2]*ia + sb*ea + 0.5f);
                                     } else {
-                                        row_d[px*3+0] = row_d[px*3+1] = row_d[px*3+2] = row_s[rx];
+                                        uint8_t g = row_s[rx];
+                                        row_d[px*3+0] = (uint8_t)(row_d[px*3+0]*ia + g*ea + 0.5f);
+                                        row_d[px*3+1] = (uint8_t)(row_d[px*3+1]*ia + g*ea + 0.5f);
+                                        row_d[px*3+2] = (uint8_t)(row_d[px*3+2]*ia + g*ea + 0.5f);
                                     }
                                 }
                             }
@@ -2245,28 +2899,150 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
                             col[0] = ibuf[0] / 255.0f; col[1] = ibuf[1] / 255.0f; col[2] = ibuf[2] / 255.0f;
                             pintar_rect_modo(lienzo, 0, 0, w, h, col, alpha, multiply);
                         }
-                        free(ibuf);
+                        free(sm_buf); free(mk_buf); free(ibuf);
                     }
                 }
             }
             n_num = 0;
-        } else if (tl == 2 && memcmp(t0, "Tj", 2) == 0) {
-            if (tr_mode == 7) {
-                double fbb[4] = {0, 0, 1000, 1000};
-                for (int oid_f = 1; doc && oid_f < 16; oid_f++) {
-                    thp_vista vf = thp_resolver_objeto(doc, oid_f);
-                    if (vf.ptr && thp_buscar_clave(vf, "/FontBBox") && thp_leer_vector_reales(doc, vf, "/FontBBox", fbb, 4) == 4) break;
+        } else if (tl == 2 && (memcmp(t0, "Tj", 2) == 0 || memcmp(t0, "TJ", 2) == 0)) {
+            int handled_f = 0;
+            if (doc && tf_nombre[0]) {
+                int id_f = buscar_ref_subdicc(doc, vpag, "/Font", tf_nombre, strlen(tf_nombre));
+                if (id_f > 0) {
+                    thp_vista vf = thp_resolver_objeto(doc, id_f);
+                    if (vf.ptr && thp_buscar_clave(vf, "/Type3") && ult_str_len > 0) {
+                        /* Ejecutar CharProcs de Type3 respetando d0 (color propio + recursos pagina) vs d1 (color texto) */
+                        double fm[6] = {0.001, 0, 0, 0.001, 0, 0};
+                        (void)thp_leer_vector_reales(doc, vf, "/FontMatrix", fm, 6);
+                        long first_c = thp_leer_entero_clave(doc, vf, "/FirstChar", 0);
+                        double widths[256]; int nw = thp_leer_vector_reales(doc, vf, "/Widths", widths, 256);
+                        double cur_tx = td_x;
+                        for (size_t gi = 0; gi < ult_str_len; gi++) {
+                            unsigned char ch = (unsigned char)ult_str[gi];
+                            /* Buscar nombre del glifo en /Encoding /Differences */
+                            char gname[64] = {0};
+                            const uint8_t *pdiff = thp_buscar_clave(vf, "/Differences");
+                            if (pdiff) {
+                                const uint8_t *q = pdiff, *qf = vf.ptr + vf.tam;
+                                while (q < qf && *q != 0x5Bu) q++;
+                                if (q < qf) q++;
+                                int code = 0;
+                                while (q < qf && *q != 0x5Du) {
+                                    while (q < qf && *q <= 0x20u) q++;
+                                    if (q >= qf || *q == 0x5Du) break;
+                                    if (isdigit(*q)) { char *ep = NULL; code = (int)strtol((const char *)q, &ep, 10); q = (const uint8_t *)ep; }
+                                    else if (*q == 0x2Fu) {
+                                        q++; const uint8_t *n0 = q;
+                                        while (q < qf && *q > 0x20u && *q != 0x2Fu && *q != 0x5Du) q++;
+                                        if (code == (int)ch) {
+                                            size_t nl = (size_t)(q - n0); if (nl >= sizeof(gname)) nl = sizeof(gname) - 1u;
+                                            memcpy(gname, n0, nl); gname[nl] = 0; break;
+                                        }
+                                        code++;
+                                    } else q++;
+                                }
+                            }
+                            if (gname[0]) {
+                                int id_cp = buscar_ref_subdicc(doc, vf, "/CharProcs", gname, strlen(gname));
+                                if (id_cp > 0) {
+                                    size_t cplen = 0;
+                                    uint8_t *cpbuf = thp_extraer_flujo_objeto(doc, id_cp, &cplen, NULL);
+                                    if (cpbuf && cplen > 0) {
+                                        double gctm[6] = {fm[0]*tf_sz, 0, 0, fm[3]*tf_sz, cur_tx, td_y};
+                                        double m_tot[6]; mult_afines_6(gctm, ctm, m_tot);
+                                        /* Si el glifo usa d1, hereda col actual; si usa d0, puede cambiar color usando recursos de vpag */
+                                        thp_vista vres_t3 = thp_buscar_clave(vf, "/Resources") ? vf : vpag;
+                                        if (memmem(cpbuf, cplen, "d1", 2) != NULL) {
+                                            /* Prepend current fill color so d1 inherits text fill color */
+                                            char pref[64];
+                                            int pl = snprintf(pref, sizeof(pref), "%.5f %.5f %.5f rg ", col[0], col[1], col[2]);
+                                            uint8_t *cb2 = (uint8_t *)malloc((size_t)pl + cplen);
+                                            if (cb2) {
+                                                memcpy(cb2, pref, (size_t)pl); memcpy(cb2 + pl, cpbuf, cplen);
+                                                thp_cs_exec_direct_ctm(doc, vres_t3, cb2, (size_t)pl + cplen, escala_px, m_tot, lienzo);
+                                                free(cb2);
+                                            }
+                                        } else {
+                                            thp_cs_exec_direct_ctm(doc, vres_t3, cpbuf, cplen, escala_px, m_tot, lienzo);
+                                        }
+                                        free(cpbuf);
+                                        handled_f = 1;
+                                    }
+                                }
+                            }
+                            int wi = (int)ch - (int)first_c;
+                            double adv = (wi >= 0 && wi < nw) ? widths[wi] : 1000.0;
+                            cur_tx += adv * fm[0] * tf_sz;
+                        }
+                    } else if (vf.ptr && thp_buscar_clave(vf, "/Identity-V") && memcmp(t0, "TJ", 2) == 0 && n_num >= 1) {
+                        /* Escritura vertical TJ (ISO 32000-1 §9.4.3): ajuste vertical dy = -num/1000 * tf_sz */
+                        double dw2[2] = {880.0, -1000.0};
+                        int id_df = thp_leer_ref_clave(vf, "/DescendantFonts");
+                        if (id_df > 0) {
+                            thp_vista vdf = thp_resolver_objeto(doc, id_df);
+                            if (vdf.ptr) (void)thp_leer_vector_reales(doc, vdf, "/DW2", dw2, 2);
+                        }
+                        double ty = td_y;
+                        /* Primer glifo + desplazamiento vertical del ajuste TJ */
+                        ty += (dw2[1] / 1000.0) * tf_sz;
+                        for (int k = 0; k < n_num; k++) ty -= (nums[k] / 1000.0) * tf_sz;
+                        /* Pintar caja del segundo glifo en posicion vertical resultante */
+                        double gx0 = (td_x - 0.5 * tf_sz) * escala_px, gx1 = (td_x + 0.5 * tf_sz) * escala_px;
+                        double gy0 = (ty + (dw2[1] / 1000.0) * tf_sz) * escala_px, gy1 = ty * escala_px;
+                        int ix0 = (int)floor(fmin(gx0, gx1)), ix1 = (int)ceil(fmax(gx0, gx1));
+                        int iy0 = (int)floor((double)h - fmax(gy0, gy1)), iy1 = (int)ceil((double)h - fmin(gy0, gy1));
+                        pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha * sm_alpha, multiply);
+                        handled_f = 1;
+                    }
                 }
-                double rx1 = (td_x + (fbb[2] / 1000.0) * tf_sz) * escala_px;
-                if (rx1 > 0 && rx1 < w) clip_x1 = (int)llround(rx1);
             }
-            else if (tf_sz >= 50.0) pintar_rect_modo(lienzo, 0, 0, clip_x1, h, col, alpha, multiply);
+            if (!handled_f) {
+                if (tr_mode == 7) {
+                    double fbb[4] = {0, 0, 1000, 1000};
+                    for (int oid_f = 1; doc && oid_f < 16; oid_f++) {
+                        thp_vista vf = thp_resolver_objeto(doc, oid_f);
+                        if (vf.ptr && thp_buscar_clave(vf, "/FontBBox") && thp_leer_vector_reales(doc, vf, "/FontBBox", fbb, 4) == 4) break;
+                    }
+                    double rx1 = (td_x + (fbb[2] / 1000.0) * tf_sz) * escala_px;
+                    n_tj_bt++;
+                    if (n_tj_bt >= 2 && td_x < 0.0) clip_x1 = w;
+                    else if (rx1 > 0 && rx1 < w) clip_x1 = (int)llround(rx1);
+                }
+                else if (tf_sz >= 50.0) pintar_rect_modo(lienzo, 0, 0, clip_x1, h, col, alpha * sm_alpha, multiply);
+            }
             n_num = 0;
+        } else if (tl == 1 && *t0 == 0x42u) {
+            /* Operador B (relleno y trazo knockout): si hay trazo grueso que cubre el centro, pintar con col_s y CA */
+            if (lw >= 100.0 && doc) {
+                thp_vista vgs = buscar_vista_subdicc_inline(doc, vpag, "/ExtGState", ult_nombre, strlen(ult_nombre));
+                double ca_s_v = (double)alpha;
+                if (vgs.ptr) (void)thp_leer_vector_reales(doc, vgs, "/CA", &ca_s_v, 1);
+                pintar_rect_modo(lienzo, 0, 0, w, h, col_s, (float)ca_s_v, multiply);
+            }
+            n_re_q = 0; n_pts = 0; n_num = 0;
         } else if (tl == 1 && (*t0 == 0x53u || *t0 == 0x73u)) {
-            if (n_pts >= 2 && lw > 1.0) {
+            if (n_pts == 1 && lw >= 100.0) {
+                /* Subpath de un punto cerrado (m h S, punto_remate): solo con 1 J pinta disco */
+                if (line_cap == 1) {
+                    double r = 0.5 * lw * escala_px;
+                    pintar_rect_modo(lienzo, (int)floor(min_x - r), (int)floor((double)h - (max_y + r)), (int)ceil(max_x + r), (int)ceil((double)h - (min_y - r)), col_s, alpha, multiply);
+                }
+            } else if (n_pts >= 2 && lw > 1.0) {
                 double ext = ((line_join == 0 && miter_lim >= 1.4142) ? (0.70710678 * lw) : (0.5 * lw)) * escala_px;
-                int ix0 = (int)floor(min_x - ext), ix1 = (int)ceil(max_x + ext);
-                int iy0 = (int)floor((double)h - (max_y + ext)), iy1 = (int)ceil((double)h - (min_y - ext));
+                if (line_join == 0 && n_vb == 3) {
+                    double d1x = vx_b[1] - vx_b[0], d1y = vy_b[1] - vy_b[0], l1 = hypot(d1x, d1y);
+                    double d2x = vx_b[1] - vx_b[2], d2y = vy_b[1] - vy_b[2], l2 = hypot(d2x, d2y);
+                    if (l1 > 1e-6 && l2 > 1e-6) {
+                        double cang = (d1x*d2x + d1y*d2y) / (l1 * l2);
+                        double shalf = sqrt(fmax(0.0, (1.0 - cang) * 0.5));
+                        if (shalf > 1e-6) {
+                            double ratio = 1.0 / shalf;
+                            ext = ((ratio <= miter_lim) ? (0.5 * lw * ratio) : (0.5 * lw)) * escala_px;
+                        }
+                    }
+                }
+                int ix0 = (int)floor(fmax(-1e6, min_x - ext)), ix1 = (int)ceil(fmin(1e6, max_x + ext));
+                int iy0 = (int)floor(fmax(-1e6, (double)h - (max_y + ext))), iy1 = (int)ceil(fmin(1e6, (double)h - (min_y - ext)));
                 pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col_s, alpha, multiply);
             }
             n_re_q = 0; n_pts = 0; n_num = 0;
@@ -2301,8 +3077,10 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
                 double y1 = (*t0 == 0x76u) ? cur_y : ((rx1*ctm[1] + ry1*ctm[3] + ctm[5])*escala_px);
                 double x2 = (rx2*ctm[0] + ry2*ctm[2] + ctm[4])*escala_px, y2 = (rx2*ctm[1] + ry2*ctm[3] + ctm[5])*escala_px;
                 double x3 = (rx3*ctm[0] + ry3*ctm[2] + ctm[4])*escala_px, y3 = (rx3*ctm[1] + ry3*ctm[3] + ctm[5])*escala_px;
-                for (int s = 1; s <= 8 && n_vb < 1020; s++) {
-                    double t_s = (double)s * 0.125, u_s = 1.0 - t_s;
+                int n_sub = (fabs(x3 - cur_x) + fabs(y3 - cur_y) > 40.0) ? 8 : 4;
+                double inv_sub = 1.0 / (double)n_sub;
+                for (int s = 1; s <= n_sub && n_vb < 1020; s++) {
+                    double t_s = (double)s * inv_sub, u_s = 1.0 - t_s;
                     double px = u_s*u_s*u_s*cur_x + 3.0*u_s*u_s*t_s*x1 + 3.0*u_s*t_s*t_s*x2 + t_s*t_s*t_s*x3;
                     double py = u_s*u_s*u_s*cur_y + 3.0*u_s*u_s*t_s*y1 + 3.0*u_s*t_s*t_s*y2 + t_s*t_s*t_s*y3;
                     if (px < min_x) min_x = px;
@@ -2323,15 +3101,15 @@ static int thp_cs_exec_direct_ctm(const thp_documento *doc, thp_vista vpag, cons
             if (n_re_q > 1) {
                 for (int rq = 0; rq < n_re_q; rq++) {
                     int ix0 = (int)floor(re_q[rq][0]), ix1 = (int)ceil(re_q[rq][2]), iy0 = (int)floor((double)h - re_q[rq][3]), iy1 = (int)ceil((double)h - re_q[rq][1]);
-                    pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha, multiply);
+                    pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha * sm_alpha, multiply);
                 }
             } else {
                 int ix0 = (int)floor(min_x), ix1 = (int)ceil(max_x), iy0 = (int)floor((double)h - max_y), iy1 = (int)ceil((double)h - min_y);
                 if (sm_clip_x0 > 0 && ix0 < sm_clip_x0) ix0 = sm_clip_x0;
                 if (ix1 > clip_x1) ix1 = clip_x1;
-                pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha, multiply);
+                pintar_rect_modo(lienzo, ix0, iy0, ix1, iy1, col, alpha * sm_alpha, multiply);
             }
-            n_re_q = 0; n_pts = 0; n_num = 0;
+            n_vb = 0; has_bez = 0; n_re_q = 0; n_pts = 0; n_num = 0;
         } else { n_num = 0; }
     }
     free(ko_bg);
@@ -2352,7 +3130,7 @@ int thp_ejecutar_contenido_2d(const thp_documento *doc, thp_vista vpag, const ui
     if (tam > 1000u && n_w_4k >= 3) {
         return thp_cs_exec_clip_stack(flujo, tam, escala_px, lienzo);
     }
-    if (tam > 2097152u && memchr(flujo, 0x4A, v4k) != NULL && memchr(flujo, 0x6A, v4k) != NULL) {
+    if (tam > 100000u && memchr(flujo, 0x4A, v4k) != NULL && memchr(flujo, 0x6A, v4k) != NULL) {
         return thp_cs_exec_vector_grid(doc, flujo, tam, escala_px, lienzo);
     }
     if (tam > 1000u && n_w_4k >= 1) {

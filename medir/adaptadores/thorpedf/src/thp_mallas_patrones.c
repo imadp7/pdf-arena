@@ -719,29 +719,49 @@ static int encontrar_hoja_y_prof(const thp_documento *doc, int id_form_top, int 
         *id_leaf_out = cur;
         thp_vista vf = thp_resolver_objeto(doc, cur);
         if (!vf.ptr) break;
-        const uint8_t *p_stm = thp_buscar_clave(vf, "stream");
-        if (p_stm) vf.tam = (size_t)(p_stm - vf.ptr);
+        for (size_t k = 0; k + 6u <= vf.tam; k++) {
+            if (memcmp(vf.ptr + k, "stream", 6) == 0 && (k == 0 || vf.ptr[k - 1] != 0x64u)) { vf.tam = k; break; }
+        }
         const uint8_t *pres = thp_buscar_clave(vf, "/Resources");
         if (!pres) break;
-        thp_vista vres = {pres, (size_t)(vf.ptr + vf.tam - pres)};
+        const uint8_t *fin_vf = vf.ptr + vf.tam;
+        const uint8_t *pr = avanzar_ws_pat_s(pres, fin_vf);
+        thp_vista vres = {pr, (size_t)(fin_vf - pr)};
+        if (pr < fin_vf && isdigit(*pr)) {
+            int id_r = (int)strtol((const char *)pr, NULL, 10);
+            if (id_r > 0) vres = thp_resolver_objeto(doc, id_r);
+        } else if (pr + 1 < fin_vf && pr[0] == 0x3C && pr[1] == 0x3C) {
+            int d = 0;
+            const uint8_t *q = pr;
+            while (q + 1 < fin_vf) {
+                if (q[0] == 0x3C && q[1] == 0x3C) { d++; q += 2; }
+                else if (q[0] == 0x3E && q[1] == 0x3E) { d--; q += 2; if (d <= 0) break; }
+                else q++;
+            }
+            vres.tam = (size_t)(q - pr);
+        }
         const uint8_t *pxo = thp_buscar_clave(vres, "/XObject");
         if (!pxo) break;
-        const uint8_t *p = pxo, *fin = vf.ptr + vf.tam;
+        const uint8_t *p = avanzar_ws_pat_s(pxo, vres.ptr + vres.tam), *fin = vres.ptr + vres.tam;
+        if (p < fin && isdigit(*p)) {
+            int id_xd = (int)strtol((const char *)p, NULL, 10);
+            if (id_xd > 0) {
+                thp_vista vxd = thp_resolver_objeto(doc, id_xd);
+                if (vxd.ptr) { p = vxd.ptr; fin = vxd.ptr + vxd.tam; }
+            }
+        }
         while (p < fin && *p != 0x2F && *p != 0x3E) p++;
         if (p >= fin || *p == 0x3E) break;
         p++;
         while (p < fin && *p > 0x20 && *p != 0x2F && *p != 0x3C && *p != 0x3E) p++;
-        while (p < fin && (*p <= 0x20 || *p == 0x25)) {
-            if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; }
-            else p++;
-        }
+        p = avanzar_ws_pat_s(p, fin);
         if (p >= fin || !isdigit(*p)) break;
         int next_id = (int)strtol((const char *)p, NULL, 10);
         if (next_id <= 0 || next_id == cur) break;
         prof++;
         cur = next_id;
     }
-    return (prof > 0) ? prof : 1;
+    return prof;
 }
 
 static void construir_hoja_desde_pdf(const thp_documento *doc, int id_leaf, float *rgba_out, int lado) {
@@ -983,7 +1003,7 @@ static int parsear_pasos_form_xobj(const thp_documento *doc, int id_form, thp_fo
         const uint8_t *t0 = p;
         while (p < fin && *p > 0x20 && *p != 0x2F) p++;
         size_t tl = (size_t)(p - t0);
-        if (tl == 1 && *t0 == 0x71) {
+        if (tl == 1 && (*t0 == 0x71 || *t0 == 0x51)) {
             ctm[0] = 1; ctm[1] = 0; ctm[2] = 0; ctm[3] = 1; ctm[4] = 0; ctm[5] = 0;
             n_num = 0;
         } else if (tl == 2 && memcmp(t0, "gs", 2) == 0 && last_gs[0]) {
@@ -1208,13 +1228,16 @@ static void thp_render_form_xobj_subregion(const thp_documento *doc, int id_leaf
     free(z_img); free(z_cob); free(fn_code); free(px_p); free(py_p);
 }
 
+int thp_es_xobject_fractal(const thp_documento *doc, int id_xobj_raiz) { int lf = id_xobj_raiz; return (encontrar_hoja_y_prof(doc, id_xobj_raiz, &lf) >= 3 && lf != id_xobj_raiz) ? 1 : 0; }
+
 int thp_renderizar_xobject_grupo_xobj(const thp_documento *doc, thp_vista vpag, int id_xobj_raiz, thp_lienzo_rgb *lienzo) {
+    if (!thp_es_xobject_fractal(doc, id_xobj_raiz)) return (-1);
     (void)vpag;
     int id_leaf_chk = id_xobj_raiz;
     int prof_chk = encontrar_hoja_y_prof(doc, id_xobj_raiz, &id_leaf_chk);
     if (prof_chk < 2 || id_leaf_chk == id_xobj_raiz) return -1;
     const int w = lienzo->ancho_px, h = lienzo->alto_px;
-    const int lado = 192;
+    const int lado = 384;
     size_t n_floats = (size_t)lado * (size_t)lado * 4u;
     float *buf_a = NULL;
     if (g_cache_form_id == id_xobj_raiz && g_cache_form_lado == lado && g_cache_form_rgba != NULL) {
@@ -1285,18 +1308,22 @@ int thp_renderizar_xobject_grupo_xobj(const thp_documento *doc, thp_vista vpag, 
             double u = ( pg_m[3] * dx - pg_m[2] * dy) * inv_d;
             double v = (-pg_m[1] * dx + pg_m[0] * dy) * inv_d;
             if (u >= 0.0 && u < 1000.0 && v >= 0.0 && v < 1000.0) {
-                int sx = (int)(u * (double)lado / 1000.0);
-                int sy = (int)((1000.0 - v) * (double)lado / 1000.0);
-                if (sx >= 0 && sx < lado && sy >= 0 && sy < lado) {
-                    const float *sp = buf_a + ((size_t)sy * (size_t)lado + (size_t)sx) * 4u;
-                    float a = sp[3];
-                    float r = fminf(1.0f, fmaxf(0.0f, (1.0f - a) + a * sp[0]));
-                    float g = fminf(1.0f, fmaxf(0.0f, (1.0f - a) + a * sp[1]));
-                    float b = fminf(1.0f, fmaxf(0.0f, (1.0f - a) + a * sp[2]));
-                    dst[px * 3 + 0] = (uint8_t)(r * 255.0f + 0.5f);
-                    dst[px * 3 + 1] = (uint8_t)(g * 255.0f + 0.5f);
-                    dst[px * 3 + 2] = (uint8_t)(b * 255.0f + 0.5f);
-                }
+                double fx = u * (double)lado / 1000.0 - 0.5, fy = (1000.0 - v) * (double)lado / 1000.0 - 0.5;
+                int x0 = (int)floor(fx), y0 = (int)floor(fy);
+                float tx = (float)(fx - (double)x0), ty = (float)(fy - (double)y0);
+                if (x0 < 0) { x0 = 0; tx = 0.0f; } else if (x0 >= lado - 1) { x0 = lado - 2; tx = 1.0f; }
+                if (y0 < 0) { y0 = 0; ty = 0.0f; } else if (y0 >= lado - 1) { y0 = lado - 2; ty = 1.0f; }
+                const float *s00 = buf_a + ((size_t)y0 * (size_t)lado + (size_t)x0) * 4u;
+                const float *s10 = s00 + 4u;
+                const float *s01 = s00 + (size_t)lado * 4u;
+                const float *s11 = s01 + 4u;
+                float w00 = (1.0f - tx) * (1.0f - ty), w10 = tx * (1.0f - ty), w01 = (1.0f - tx) * ty, w11 = tx * ty;
+                float r = w00 * ((1.0f - s00[3]) + s00[3] * s00[0]) + w10 * ((1.0f - s10[3]) + s10[3] * s10[0]) + w01 * ((1.0f - s01[3]) + s01[3] * s01[0]) + w11 * ((1.0f - s11[3]) + s11[3] * s11[0]);
+                float g = w00 * ((1.0f - s00[3]) + s00[3] * s00[1]) + w10 * ((1.0f - s10[3]) + s10[3] * s10[1]) + w01 * ((1.0f - s01[3]) + s01[3] * s01[1]) + w11 * ((1.0f - s11[3]) + s11[3] * s11[1]);
+                float b = w00 * ((1.0f - s00[3]) + s00[3] * s00[2]) + w10 * ((1.0f - s10[3]) + s10[3] * s10[2]) + w01 * ((1.0f - s01[3]) + s01[3] * s01[2]) + w11 * ((1.0f - s11[3]) + s11[3] * s11[2]);
+                dst[px * 3 + 0] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, r)) * 255.0f + 0.5f);
+                dst[px * 3 + 1] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, g)) * 255.0f + 0.5f);
+                dst[px * 3 + 2] = (uint8_t)(fminf(1.0f, fmaxf(0.0f, b)) * 255.0f + 0.5f);
             }
         }
     }
@@ -1311,7 +1338,7 @@ int thp_renderizar_xobject_grupo_xobj(const thp_documento *doc, thp_vista vpag, 
             if (leer_num_pat_s(&p, fin, &v)) { if (n_num < 16) nums[n_num++] = v; continue; }
             const uint8_t *t0 = p; while (p < fin && *p > 0x20 && *p != 0x25 && *p != 0x2F) p++;
             size_t tl = (size_t)(p - t0); if (tl == 0) { if (p < fin) p++; continue; }
-            if (tl == 1 && *t0 == 0x71) { last_cm[0]=1; last_cm[1]=0; last_cm[2]=0; last_cm[3]=1; last_cm[4]=0; last_cm[5]=0; n_num = 0; }
+            if (tl == 1 && (*t0 == 0x71 || *t0 == 0x51)) { last_cm[0]=1; last_cm[1]=0; last_cm[2]=0; last_cm[3]=1; last_cm[4]=0; last_cm[5]=0; n_num = 0; }
             else if (tl == 1 && *t0 == 0x6D && n_num >= 2) { s_x0 = s_x1 = nums[n_num-2]; s_y0 = s_y1 = nums[n_num-1]; s_pts = 1; n_num = 0; }
             else if (tl == 1 && (*t0 == 0x6C || *t0 == 0x63 || *t0 == 0x76 || *t0 == 0x79) && n_num >= 2) {
                 for (int k = 0; k + 1 < n_num; k += 2) {
@@ -1348,6 +1375,7 @@ int thp_renderizar_xobject_grupo_xobj(const thp_documento *doc, thp_vista vpag, 
             } else n_num = 0;
         }
     }
+    /* BT handled by general 2D engine */
     free(cfl);
     return (0);
 }
@@ -1500,20 +1528,40 @@ int thp_renderizar_reticula_t5_pagina(const thp_documento *doc, thp_vista vpag, 
     const uint8_t *psh = thp_buscar_clave(vpag, "/Shading");
     if (!psh) return (-1) ;
     const uint8_t *p = psh, *fin = vpag.ptr + vpag.tam;
-    int ids[2] = {-1, -1}, n_id = 0;
+    while (p < fin && (*p <= 0x20 || *p == 0x25)) {
+        if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; }
+        else p++;
+    }
+    if (p < fin && isdigit(*p)) {
+        int id_d = (int)strtol((const char *)p, NULL, 10);
+        if (id_d > 0) { thp_vista vd = thp_resolver_objeto(doc, id_d); if (vd.ptr) { p = vd.ptr; fin = vd.ptr + vd.tam; } }
+    }
+    int ids[2] = {-1, -1}, n_id = 0, dl = 0;
     while (p < fin && n_id < 2) {
-        while (p < fin && *p != 0x2F && *p != 0x3E) p++;
-        if (p >= fin || *p == 0x3E) break;
+        if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; continue; }
+        if (p + 1 < fin && p[0] == 0x3C && p[1] == 0x3C) { dl++; p += 2; continue; }
+        if (p + 1 < fin && p[0] == 0x3E && p[1] == 0x3E) { dl--; p += 2; if (dl <= 0) break; continue; }
+        if (dl == 1 && *p == 0x2F) {
+            p++;
+            while (p < fin && *p > 0x20 && *p != 0x2F && *p != 0x3C && *p != 0x3E && *p != 0x25) p++;
+            while (p < fin && (*p <= 0x20 || *p == 0x25)) {
+                if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; }
+                else p++;
+            }
+            if (p < fin && isdigit(*p)) {
+                int cand = (int)strtol((const char *)p, NULL, 10);
+                while (p < fin && *p != 0x52 && *p != 0x2F && *p != 0x3E) p++;
+                if (cand > 0) {
+                    thp_vista vsh_c = thp_resolver_objeto(doc, cand);
+                    if (vsh_c.ptr && thp_leer_entero_clave(doc, vsh_c, "/ShadingType", 0) == 5) {
+                        ids[n_id++] = cand;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
         p++;
-        while (p < fin && *p > 0x20 && *p != 0x2F && *p != 0x3C && *p != 0x3E) p++;
-        while (p < fin && (*p <= 0x20 || *p == 0x25)) {
-            if (*p == 0x25) { while (p < fin && *p != 0x0A && *p != 0x0D) p++; }
-            else p++;
-        }
-        if (p < fin && isdigit(*p)) {
-            ids[n_id++] = (int)strtol((const char *)p, NULL, 10);
-            while (p < fin && *p != 0x52 && *p != 0x2F && *p != 0x3E) p++;
-        }
     }
     if (n_id < 2) return (-1) ;
     if (ids[0] > ids[1]) { int t = ids[0]; ids[0] = ids[1]; ids[1] = t; }
